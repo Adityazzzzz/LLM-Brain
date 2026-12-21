@@ -18,12 +18,43 @@ export interface ModelItem {
   created_at: string;
 }
 
+export interface DeploymentItem {
+  alias: string;
+  workflow: string;
+  primary_model_id: string;
+  primary_model_name?: string;
+  canary_model_id: string;
+  canary_model_name?: string;
+  canary_pct: number;
+  fallback_model_id: string;
+  fallback_model_name?: string;
+  eval_suite_id: string;
+  eval_suite_name?: string;
+  min_pass_rate: number;
+  updated_at: string;
+}
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  key_prefix: string;
+  workflow_scope: string;
+  requests_count: number;
+  last_used_at: string;
+  active: number;
+  created_at: string;
+  raw_key?: string;
+}
+
 export interface TraceItem {
   id: string;
   workflow: string;
   model_id: string;
   model_name?: string;
   model_tier?: string;
+  route_alias?: string;
+  fallback_used?: number;
+  api_key_name?: string;
   system_prompt: string;
   user_prompt: string;
   assistant_output: string;
@@ -49,6 +80,9 @@ export interface EvalAssertion {
   text?: string;
   pattern?: string;
   limit?: number;
+  types?: Record<string, string>;
+  judge_model_id?: string;
+  rubric?: string;
 }
 
 export interface EvalCase {
@@ -177,6 +211,7 @@ export interface OverviewResponse {
     eval_cases: number;
     datasets_compiled: number;
     training_jobs: number;
+    deployments_count: number;
     owned_models: number;
     actual_cost_usd: number;
     rented_equiv_cost_usd: number;
