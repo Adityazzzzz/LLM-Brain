@@ -37,8 +37,10 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
   const [carrySuite, setCarrySuite] = useState('');
   const [carrying, setCarrying] = useState(false);
 
-  const [exportOutput, setExportOutput] = useState<{ train_script: string; notebook_json: string; modelfile?: string } | null>(null);
+  const [exportOutput, setExportOutput] = useState<{ train_script: string; notebook_json: string; modelfile?: string; model_id?: string } | null>(null);
   const [inspectedDs, setInspectedDs] = useState<DatasetDetail | null>(null);
+  const [ollamaName, setOllamaName] = useState('forgeiq-owned:latest');
+  const [ollamaUrl, setOllamaUrl] = useState('http://127.0.0.1:11434');
 
   useEffect(() => {
     if (!baseModel && baseModels.length > 0) {
@@ -110,6 +112,7 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
         train_script: prev?.train_script || '',
         notebook_json: prev?.notebook_json || '',
         modelfile: res.modelfile,
+        model_id: res.model.id,
       }));
       setTrainModelName('');
       await onRefresh();
@@ -417,6 +420,36 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
           <div style={{ marginBottom: 12 }}>
             <label>Generated Ollama Modelfile (`ollama create my-owned-model -f Modelfile`)</label>
             <pre className="code-box" style={{ maxHeight: 170 }}>{exportOutput.modelfile}</pre>
+            {exportOutput.model_id && (
+              <div className="row-wrap" style={{ marginTop: 10 }}>
+                <input
+                  value={ollamaUrl}
+                  onChange={(e) => setOllamaUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:11434"
+                  style={{ width: 220 }}
+                />
+                <input
+                  value={ollamaName}
+                  onChange={(e) => setOllamaName(e.target.value)}
+                  placeholder="forgeiq-owned:latest"
+                  style={{ width: 200 }}
+                />
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={() =>
+                    api
+                      .deployOllama({ model_id: exportOutput.model_id!, ollama_name: ollamaName, ollama_url: ollamaUrl })
+                      .then((r) => {
+                        onRefresh();
+                        notify(`Created local Ollama model "${r.ollama_model}"`);
+                      })
+                      .catch((err) => notify(err instanceof Error ? err.message : 'Ollama push failed'))
+                  }
+                >
+                  Push Directly to Local Ollama
+                </button>
+              </div>
+            )}
           </div>
         )}
         {exportOutput?.train_script && (
