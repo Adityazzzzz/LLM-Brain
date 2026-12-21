@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Flag, Play, Plus, Server, Trash2, Wifi } from 'lucide-react';
 import { api } from '../api';
-import type { CatalogResponse, EvalSuite, ModelItem } from '../types';
+import type { CatalogResponse, DeploymentItem, EvalSuite, ModelItem } from '../types';
 import { JsonView } from './JsonView';
 
 interface Props {
   models: ModelItem[];
+  deployments: DeploymentItem[];
   suites: EvalSuite[];
   catalog: CatalogResponse | null;
   onRefresh: () => Promise<void>;
@@ -20,7 +21,7 @@ interface PlaygroundResult {
   traceId: string;
 }
 
-export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: Props) {
+export function PlaygroundPage({ models, deployments, suites, catalog, onRefresh, notify }: Props) {
   const presets = catalog?.provider_presets || [];
   const templates = catalog?.templates || [];
 
@@ -204,24 +205,34 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
             <div className="field">
               <label>Model A (Baseline)</label>
               <select value={modelA} onChange={(e) => setModelA(e.target.value)}>
-                {models.length === 0 ? (
+                {models.length === 0 && deployments.length === 0 ? (
                   <option value="">Register a model below</option>
                 ) : (
-                  models.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name}</option>
-                  ))
+                  <>
+                    {deployments.map((d) => (
+                      <option key={`dep-${d.alias}`} value={d.alias}>Route: {d.alias} ({d.primary_model_name || d.primary_model_id})</option>
+                    ))}
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </>
                 )}
               </select>
             </div>
             <div className="field">
               <label>Model B (Challenger / Owned)</label>
               <select value={modelB} onChange={(e) => setModelB(e.target.value)}>
-                {models.length === 0 ? (
+                {models.length === 0 && deployments.length === 0 ? (
                   <option value="">Register a model below</option>
                 ) : (
-                  models.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name}</option>
-                  ))
+                  <>
+                    {deployments.map((d) => (
+                      <option key={`dep-${d.alias}`} value={d.alias}>Route: {d.alias} ({d.primary_model_name || d.primary_model_id})</option>
+                    ))}
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </>
                 )}
               </select>
             </div>
