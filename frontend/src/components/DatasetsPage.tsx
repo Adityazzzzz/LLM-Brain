@@ -174,15 +174,15 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
           <div className="page-eyebrow">Train &amp; Upgrade</div>
           <h1 className="page-title">Datasets, Adapter Training &amp; Carry-Forward</h1>
           <p className="page-desc">
-            Compile leak-free SFT &amp; DPO datasets, train owned checkpoints, export free Colab T4 QLoRA notebooks, and carry intelligence forward to newer base models.
+            Compile leak-free SFT &amp; DPO datasets, train owned checkpoints, export Colab T4 QLoRA notebooks, and carry intelligence forward onto newer base models.
           </p>
         </div>
       </div>
 
-      <div className="grid-2" style={{ marginBottom: 18 }}>
+      <div className="grid-2" style={{ marginBottom: 20 }}>
         <div className="card">
           <div className="card-title">
-            <span className="row"><Database size={16} color="#22d3ee" /> 1. Compile SFT &amp; DPO Dataset</span>
+            <span className="row"><Database size={16} color="#fb651e" /> 1. Compile SFT &amp; DPO Dataset</span>
           </div>
           <div className="field">
             <label>Dataset Name</label>
@@ -217,7 +217,7 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
 
         <div className="card">
           <div className="card-title">
-            <span className="row"><Rocket size={16} color="#a5b4fc" /> 2. Carry Intelligence to New Base Model</span>
+            <span className="row"><Rocket size={16} color="#fb651e" /> 2. Carry Intelligence to New Base Model</span>
           </div>
           <div className="grid-2">
             <div className="field">
@@ -258,11 +258,13 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
         </div>
       </div>
 
-      <div className="card" style={{ marginBottom: 18 }}>
-        <div className="card-title">Compiled Datasets ({datasets.length})</div>
+      <div className="card" style={{ marginBottom: 20, padding: datasets.length ? 0 : 20, overflow: 'hidden' }}>
+        <div style={{ padding: datasets.length ? '14px 18px' : '0 0 12px', borderBottom: datasets.length ? '1px solid var(--border)' : 'none', fontWeight: 700, fontSize: 15 }}>
+          Compiled Datasets ({datasets.length})
+        </div>
         {datasets.length === 0 ? (
           <div className="empty-state">
-            <Database size={26} color="#8896ab" />
+            <Database size={24} color="#71717a" />
             <h3>No Compiled Datasets Yet</h3>
             <p>Mark traces as <strong>Corrected</strong> or <strong>Passed</strong> in Traces, then click <strong>Compile SFT + DPO JSONL</strong> above.</p>
           </div>
@@ -285,7 +287,7 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
                     <td style={{ fontWeight: 600 }}>{ds.name}</td>
                     <td><span className="badge badge-neutral">{ds.workflow}</span></td>
                     <td><span className="badge badge-green">{ds.sft_count} rows</span></td>
-                    <td><span className="badge badge-purple">{ds.dpo_count} pairs</span></td>
+                    <td><span className="badge badge-orange">{ds.dpo_count} pairs</span></td>
                     <td className="mono" style={{ color: 'var(--text-muted)', fontSize: 12 }}>{ds.eval_holdout_count}</td>
                     <td>
                       <div className="row">
@@ -317,7 +319,7 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
         )}
       </div>
 
-      <div className="card" style={{ marginBottom: 18 }}>
+      <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-title">
           <span>3. Train Owned Checkpoint &amp; Export Free GPU QLoRA Recipe</span>
           <span className="badge badge-green">Local Adapter + Colab T4 (.ipynb)</span>
@@ -413,7 +415,7 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
 
         {exportOutput?.modelfile && (
           <div style={{ marginBottom: 12 }}>
-            <label>Generated Ollama Modelfile (Run locally with `ollama create my-owned-model -f Modelfile`)</label>
+            <label>Generated Ollama Modelfile (`ollama create my-owned-model -f Modelfile`)</label>
             <pre className="code-box" style={{ maxHeight: 170 }}>{exportOutput.modelfile}</pre>
           </div>
         )}
@@ -426,8 +428,10 @@ export function DatasetsPage({ datasets, models, suites, jobs, catalog, onRefres
       </div>
 
       {jobs.length > 0 && (
-        <div className="card">
-          <div className="card-title">Training Run History ({jobs.length})</div>
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15 }}>
+            Training Run History ({jobs.length})
+          </div>
           <div className="table-wrap">
             <table>
               <thead>
