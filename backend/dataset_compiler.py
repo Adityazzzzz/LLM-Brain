@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any
 
 from db import new_id, utc_now
+from synthesizer import analyze_dataset_quality
 
 
 def _normalize_prompt_key(system_prompt: str, user_prompt: str) -> str:
@@ -93,12 +94,16 @@ def compile_dataset(
     sft_jsonl = "\n".join(sft_records)
     dpo_jsonl = "\n".join(dpo_records)
 
+    sft_objs = [json.loads(line) for line in sft_records]
+    dpo_objs = [json.loads(line) for line in dpo_records]
+    quality = analyze_dataset_quality(sft_objs, dpo_objs)
+
     conn.execute(
         """
         INSERT INTO datasets (
             id, name, workflow, sft_count, dpo_count, eval_holdout_count,
-            sft_jsonl, dpo_jsonl, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            sft_jsonl, dpo_jsonl, quality_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             dataset_id,
@@ -109,6 +114,7 @@ def compile_dataset(
             holdout_skipped,
             sft_jsonl,
             dpo_jsonl,
+            json.dumps(quality),
             created_at,
         ),
     )
@@ -121,5 +127,6 @@ def compile_dataset(
         "sft_count": len(sft_records),
         "dpo_count": len(dpo_records),
         "eval_holdout_count": holdout_skipped,
+        "quality": quality,
         "created_at": created_at,
     }
