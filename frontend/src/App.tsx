@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, Cpu, Database, FlaskConical, LayoutDashboard, ShieldCheck } from 'lucide-react';
+import { Activity, Cpu, Database, FlaskConical, LayoutDashboard } from 'lucide-react';
 import { api } from './api';
 import { DatasetsPage } from './components/DatasetsPage';
 import { EvalsPage } from './components/EvalsPage';
@@ -60,76 +60,46 @@ export default function App() {
     }
   };
 
-  const navGroups: Array<{
-    section: string;
-    items: Array<{ id: Tab; label: string; icon: JSX.Element; count?: number }>;
-  }> = [
-    {
-      section: 'Control Plane',
-      items: [
-        { id: 'overview', label: 'Overview', icon: <LayoutDashboard size={16} /> },
-        { id: 'playground', label: 'Playground & Models', icon: <Cpu size={16} />, count: models.length },
-      ],
-    },
-    {
-      section: 'Observe & Evaluate',
-      items: [
-        { id: 'traces', label: 'Traces & Failures', icon: <Activity size={16} />, count: overview?.metrics.total_traces },
-        { id: 'evals', label: 'Eval Matrix', icon: <FlaskConical size={16} />, count: suites.length },
-      ],
-    },
-    {
-      section: 'Own & Upgrade',
-      items: [
-        { id: 'datasets', label: 'Datasets & Training', icon: <Database size={16} />, count: datasets.length },
-      ],
-    },
+  const navItems: Array<{ id: Tab; label: string; icon: JSX.Element; count?: number }> = [
+    { id: 'overview', label: 'Overview', icon: <LayoutDashboard size={15} /> },
+    { id: 'playground', label: 'Playground', icon: <Cpu size={15} />, count: models.length },
+    { id: 'traces', label: 'Traces', icon: <Activity size={15} />, count: overview?.metrics.total_traces },
+    { id: 'evals', label: 'Eval Matrix', icon: <FlaskConical size={15} />, count: suites.length },
+    { id: 'datasets', label: 'Datasets & Train', icon: <Database size={15} />, count: datasets.length },
   ];
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-icon">
-            <ShieldCheck size={18} />
+    <div>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand" onClick={() => setTab('overview')}>
+            <div className="yc-mark">F</div>
+            <div>
+              <div className="brand-title">ForgeIQ</div>
+              <div className="brand-sub">Own Your Intelligence</div>
+            </div>
           </div>
-          <div>
-            <div className="brand-title">ForgeIQ</div>
-            <div className="brand-sub">Own Your Intelligence</div>
-          </div>
-        </div>
 
-        {navGroups.map((group) => (
-          <div key={group.section}>
-            <div className="nav-section-label">{group.section}</div>
-            <nav className="nav-list">
-              {group.items.map((item) => (
-                <button
-                  key={item.id}
-                  className={`nav-btn ${tab === item.id ? 'active' : ''}`}
-                  onClick={() => setTab(item.id)}
-                >
-                  <span className="nav-btn-left">
-                    {item.icon}
-                    <span>{item.label}</span>
-                  </span>
-                  {item.count !== undefined && <span className="nav-count">{item.count}</span>}
-                </button>
-              ))}
-            </nav>
-          </div>
-        ))}
+          <nav className="topnav-links">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                className={`topnav-btn ${tab === item.id ? 'active' : ''}`}
+                onClick={() => setTab(item.id)}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+                {item.count !== undefined && <span className="nav-count">{item.count}</span>}
+              </button>
+            ))}
+          </nav>
 
-        <div className="sidebar-footer">
-          <div className="row" style={{ gap: 8 }}>
+          <div className="topbar-status">
             <span className="status-dot" />
-            <span style={{ fontWeight: 600, fontSize: 12.5 }}>Local Gateway Ready</span>
-          </div>
-          <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            POST /v1/chat/completions
+            <span className="mono">/v1/chat/completions</span>
           </div>
         </div>
-      </aside>
+      </header>
 
       <main className="main-area">
         {tab === 'overview' && (
