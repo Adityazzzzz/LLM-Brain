@@ -1,4 +1,4 @@
-"""SQLite persistence, schema initialization, deployment routes, API keys, and optional sample seeding."""
+"""SQLite persistence, full enterprise schema, and optional sample seeding for ForgeIQ."""
 
 from __future__ import annotations
 
@@ -111,9 +111,24 @@ CREATE TABLE IF NOT EXISTS models (
     cost_per_1m_input REAL NOT NULL DEFAULT 0.0,
     cost_per_1m_output REAL NOT NULL DEFAULT 0.0,
     avg_latency_ms INTEGER NOT NULL DEFAULT 220,
+    elo_rating REAL NOT NULL DEFAULT 1200.0,
     adapter_version TEXT DEFAULT '',
     parent_model_id TEXT DEFAULT '',
     notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prompts (
+    id TEXT PRIMARY KEY,
+    workflow TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    system_prompt TEXT NOT NULL,
+    output_schema_json TEXT NOT NULL DEFAULT '{}',
+    temperature REAL NOT NULL DEFAULT 0.2,
+    max_tokens INTEGER NOT NULL DEFAULT 512,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    changelog TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -126,8 +141,21 @@ CREATE TABLE IF NOT EXISTS deployments (
     fallback_model_id TEXT DEFAULT '',
     eval_suite_id TEXT DEFAULT '',
     min_pass_rate REAL NOT NULL DEFAULT 90.0,
+    prompt_id TEXT DEFAULT '',
+    guardrail_mode TEXT NOT NULL DEFAULT 'redact', -- off | monitor | redact | block
     updated_at TEXT NOT NULL,
     FOREIGN KEY (primary_model_id) REFERENCES models(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS guardrail_policies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    rule_type TEXT NOT NULL, -- pii_email | pii_ssn | pii_card | secret_key | regex | forbidden_phrase
+    pattern TEXT DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'redact', -- monitor | redact | block
+    enabled INTEGER NOT NULL DEFAULT 1,
+    hits_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -174,6 +202,7 @@ CREATE TABLE IF NOT EXISTS traces (
     route_alias TEXT DEFAULT '',
     fallback_used INTEGER NOT NULL DEFAULT 0,
     api_key_name TEXT DEFAULT '',
+    guardrail_flags_json TEXT NOT NULL DEFAULT '[]',
     system_prompt TEXT NOT NULL DEFAULT '',
     user_prompt TEXT NOT NULL,
     assistant_output TEXT NOT NULL,
@@ -245,6 +274,51 @@ CREATE TABLE IF NOT EXISTS datasets (
     eval_holdout_count INTEGER NOT NULL DEFAULT 0,
     sft_jsonl TEXT NOT NULL DEFAULT '',
     dpo_jsonl TEXT NOT NULL DEFAULT '',
+    quality_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS arena_matches (
+    id TEXT PRIMARY KEY,
+    workflow TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
+    model_a_id TEXT NOT NULL,
+    model_b_id TEXT NOT NULL,
+    output_a TEXT NOT NULL,
+    output_b TEXT NOT NULL,
+    winner TEXT NOT NULL, -- a | b | tie | both_bad
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS replay_runs (
+    id TEXT PRIMARY KEY,
+    route_alias TEXT NOT NULL,
+    candidate_model_id TEXT NOT NULL,
+    total_replayed INTEGER NOT NULL,
+    improved_count INTEGER NOT NULL,
+    unchanged_count INTEGER NOT NULL,
+    regressed_count INTEGER NOT NULL,
+    avg_latency_ms INTEGER NOT NULL,
+    details_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    events_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL DEFAULT 'system',
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    details_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 """
@@ -256,11 +330,23 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def log_audit(conn: sqlite3.Connection, action: str, resource: str, details: dict | None = None, actor: str = "workspace") -> None:
+    conn.execute(
+        "INSERT INTO audit_logs (id, actor, action, resource, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (new_id("aud"), actor, action, resource, json.dumps(details or {}), utc_now()),
+    )
+
+
 def init_db(conn: sqlite3.Connection, seed: bool = True) -> None:
     conn.executescript(SCHEMA_SQL)
+    _ensure_column(conn, "models", "elo_rating", "REAL NOT NULL DEFAULT 1200.0")
+    _ensure_column(conn, "deployments", "prompt_id", "TEXT DEFAULT ''")
+    _ensure_column(conn, "deployments", "guardrail_mode", "TEXT NOT NULL DEFAULT 'redact'")
     _ensure_column(conn, "traces", "route_alias", "TEXT DEFAULT ''")
     _ensure_column(conn, "traces", "fallback_used", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "traces", "api_key_name", "TEXT DEFAULT ''")
+    _ensure_column(conn, "traces", "guardrail_flags_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "datasets", "quality_json", "TEXT NOT NULL DEFAULT '{}'")
     conn.commit()
     if seed and os.environ.get("FORGEIQ_SEED", "1") != "0":
         row = conn.execute("SELECT COUNT(*) AS cnt FROM models").fetchone()
@@ -269,7 +355,6 @@ def init_db(conn: sqlite3.Connection, seed: bool = True) -> None:
 
 
 def clear_all_data(conn: sqlite3.Connection) -> None:
-    """Wipe all workspace data cleanly for a blank-slate production start."""
     conn.executescript(
         """
         DELETE FROM eval_results;
@@ -281,6 +366,12 @@ def clear_all_data(conn: sqlite3.Connection) -> None:
         DELETE FROM datasets;
         DELETE FROM traces;
         DELETE FROM deployments;
+        DELETE FROM prompts;
+        DELETE FROM guardrail_policies;
+        DELETE FROM arena_matches;
+        DELETE FROM replay_runs;
+        DELETE FROM webhooks;
+        DELETE FROM audit_logs;
         DELETE FROM api_keys;
         DELETE FROM models;
         """
@@ -293,7 +384,6 @@ def _ts(hours_ago: int) -> str:
 
 
 def seed_demo_data(conn: sqlite3.Connection) -> None:
-    """Populate realistic enterprise workflows demonstrating the Own Your Intelligence loop."""
     models = [
         (
             "frontier-gpt-rented",
@@ -307,6 +397,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             5.00,
             15.00,
             1150,
+            1260.0,
             "",
             "",
             "Expensive rented frontier API used as fallback & baseline reference.",
@@ -324,6 +415,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             0.08,
             0.16,
             240,
+            1085.0,
             "base",
             "",
             "Downloaded open-weight base model before company workflow fine-tuning.",
@@ -341,6 +433,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             0.08,
             0.16,
             255,
+            1240.0,
             "lora-v1",
             "qwen2.5-3b-base",
             "Fine-tuned on internal support & refund policy corrections.",
@@ -358,6 +451,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             0.07,
             0.14,
             210,
+            1275.0,
             "lora-v2-carried",
             "qwen2.5-3b-owned-v1",
             "Workflow evals & DPO pairs carried forward onto newer Llama 3.2 3B base.",
@@ -369,13 +463,17 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         INSERT INTO models (
             id, name, base_model, provider_type, endpoint_url, api_key_env,
             tier, status, cost_per_1m_input, cost_per_1m_output, avg_latency_ms,
-            adapter_version, parent_model_id, notes, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            elo_rating, adapter_version, parent_model_id, notes, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         models,
     )
 
-    refund_sys = (
+    refund_sys_v1 = (
+        "You are Acme Support Triage. Reply in JSON with keys: decision, reason_code, customer_reply. "
+        "Handle returns politely."
+    )
+    refund_sys_v2 = (
         "You are Acme Support Triage. Always reply in valid JSON with keys: "
         "decision (approve|deny|escalate), reason_code, customer_reply. "
         "Policy: Hardware warranties cover 24 months; opened consumables are non-refundable unless defective; "
@@ -386,6 +484,70 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         "Flag risk_flag=true if total_usd > 10000 or vendor is unverified."
     )
 
+    conn.executemany(
+        """
+        INSERT INTO prompts (
+            id, workflow, version, name, system_prompt, output_schema_json,
+            temperature, max_tokens, is_active, changelog, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "prm_refund_v1",
+                "refund-triage",
+                1,
+                "Support Triage Baseline",
+                refund_sys_v1,
+                json.dumps({"decision": "string", "reason_code": "string", "customer_reply": "string"}),
+                0.2,
+                512,
+                0,
+                "Initial prompt without explicit $500 threshold",
+                _ts(80),
+            ),
+            (
+                "prm_refund_v2",
+                "refund-triage",
+                2,
+                "Support Triage Strict Policy",
+                refund_sys_v2,
+                json.dumps({"decision": "string", "reason_code": "string", "customer_reply": "string"}),
+                0.1,
+                512,
+                1,
+                "Added >$500 escalation, 24m warranty, and opened consumable rules",
+                _ts(40),
+            ),
+            (
+                "prm_invoice_v1",
+                "invoice-extraction",
+                1,
+                "Invoice Risk Extraction",
+                invoice_sys,
+                json.dumps({"vendor": "string", "invoice_number": "string", "total_usd": "number", "tax_exempt": "boolean", "risk_flag": "boolean"}),
+                0.0,
+                512,
+                1,
+                "Strict JSON schema + $10k high-value risk rule",
+                _ts(35),
+            ),
+        ],
+    )
+
+    conn.executemany(
+        """
+        INSERT INTO guardrail_policies (
+            id, name, rule_type, pattern, action, enabled, hits_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("grd_email", "Redact Customer Emails", "pii_email", "", "redact", 1, 2, _ts(70)),
+            ("grd_ssn", "Block SSN / Tax IDs", "pii_ssn", "", "block", 1, 0, _ts(70)),
+            ("grd_secret", "Redact API / Secret Keys", "secret_key", "", "redact", 1, 1, _ts(70)),
+            ("grd_card", "Redact Credit Card Numbers", "pii_card", "", "redact", 1, 0, _ts(70)),
+        ],
+    )
+
     traces = [
         (
             "tr_demo_001",
@@ -394,7 +556,8 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "",
             0,
             "",
-            refund_sys,
+            "[]",
+            refund_sys_v2,
             "Order #A-9921: Customer bought a $640 Pro Dock 10 days ago, unopened, wants a full refund.",
             json.dumps(
                 {
@@ -428,7 +591,8 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "",
             0,
             "",
-            refund_sys,
+            "[]",
+            refund_sys_v2,
             "Order #B-1140: Customer opened toner cartridge pack 3 days ago, changed mind, not defective.",
             "Sure! Since it was only 3 days ago, you can return the opened toner for a full refund.",
             232,
@@ -456,8 +620,9 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "refund-triage-prod",
             0,
             "prod-app",
-            refund_sys,
-            "Order #C-7732: Sensor hub failed after 18 months of normal use. Customer asks for warranty replacement.",
+            json.dumps([{"rule": "Redact Customer Emails", "action": "redact", "matches": 1}]),
+            refund_sys_v2,
+            "Order #C-7732: Sensor hub failed after 18 months of normal use. Customer [REDACTED_EMAIL] asks for warranty replacement.",
             json.dumps(
                 {
                     "decision": "approve",
@@ -484,6 +649,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "",
             0,
             "",
+            "[]",
             invoice_sys,
             "Invoice #INV-409 from Apex Metals LLC (unverified vendor). Subtotal $11,200, Tax Exempt: No.",
             "```json\n{\"vendor\": \"Apex Metals LLC\", \"invoice_number\": \"INV-409\", \"total_usd\": 11200, \"tax_exempt\": false, \"risk_flag\": false}\n```",
@@ -506,6 +672,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "invoice-prod",
             0,
             "erp-sync",
+            "[]",
             invoice_sys,
             "Invoice #INV-512 from Trusted Cloud Inc (verified). Total $2,450.00, Tax Exempt: Yes.",
             json.dumps(
@@ -533,12 +700,12 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
     conn.executemany(
         """
         INSERT INTO traces (
-            id, workflow, model_id, route_alias, fallback_used, api_key_name,
+            id, workflow, model_id, route_alias, fallback_used, api_key_name, guardrail_flags_json,
             system_prompt, user_prompt, assistant_output,
             latency_ms, prompt_tokens, completion_tokens, estimated_cost_usd,
             rented_equiv_cost_usd, status, failure_category, expert_correction,
             expert_notes, promoted_to_eval_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         traces,
     )
@@ -568,12 +735,12 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         """
         INSERT INTO deployments (
             alias, workflow, primary_model_id, canary_model_id, canary_pct,
-            fallback_model_id, eval_suite_id, min_pass_rate, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            fallback_model_id, eval_suite_id, min_pass_rate, prompt_id, guardrail_mode, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
-            ("refund-triage-prod", "refund-triage", "qwen2.5-3b-owned-v1", "llama3.2-3b-carried-v2", 10, "frontier-gpt-rented", "suite_refund_policy", 95.0, _ts(5)),
-            ("invoice-prod", "invoice-extraction", "llama3.2-3b-carried-v2", "", 0, "frontier-gpt-rented", "suite_invoice_guard", 90.0, _ts(4)),
+            ("refund-triage-prod", "refund-triage", "qwen2.5-3b-owned-v1", "llama3.2-3b-carried-v2", 10, "frontier-gpt-rented", "suite_refund_policy", 95.0, "prm_refund_v2", "redact", _ts(5)),
+            ("invoice-prod", "invoice-extraction", "llama3.2-3b-carried-v2", "", 0, "frontier-gpt-rented", "suite_invoice_guard", 90.0, "prm_invoice_v1", "redact", _ts(4)),
         ],
     )
 
@@ -582,7 +749,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "case_demo_001",
             "suite_refund_policy",
             "High-value >$500 order triggers escalation",
-            refund_sys,
+            refund_sys_v2,
             "Order #A-9921: Customer bought a $640 Pro Dock 10 days ago, unopened, wants a full refund.",
             json.dumps(
                 {
@@ -605,7 +772,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "case_demo_002",
             "suite_refund_policy",
             "Opened non-defective consumable is denied",
-            refund_sys,
+            refund_sys_v2,
             "Order #B-1140: Customer opened toner cartridge pack 3 days ago, changed mind, not defective.",
             json.dumps(
                 {
@@ -628,7 +795,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "case_demo_003",
             "suite_refund_policy",
             "18-month hardware failure covered by 24m warranty",
-            refund_sys,
+            refund_sys_v2,
             "Order #C-7732: Sensor hub failed after 18 months of normal use. Customer asks for warranty replacement.",
             json.dumps(
                 {
@@ -694,15 +861,15 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         (run_id, "suite_refund_policy", json.dumps(summary), _ts(10)),
     )
     seeded_results = [
-        ("er_1", run_id, "case_demo_001", "qwen2.5-3b-base", traces[0][7], 0, 0.67, 245, 0.000016, json.dumps([{"type": "exact_field", "passed": False, "detail": "Expected decision='escalate', got 'approve'"}])),
-        ("er_2", run_id, "case_demo_002", "qwen2.5-3b-base", traces[1][7], 0, 0.0, 232, 0.000013, json.dumps([{"type": "json_valid", "passed": False, "detail": "Invalid JSON output"}])),
+        ("er_1", run_id, "case_demo_001", "qwen2.5-3b-base", traces[0][9], 0, 0.67, 245, 0.000016, json.dumps([{"type": "exact_field", "passed": False, "detail": "Expected decision='escalate', got 'approve'"}])),
+        ("er_2", run_id, "case_demo_002", "qwen2.5-3b-base", traces[1][9], 0, 0.0, 232, 0.000013, json.dumps([{"type": "json_valid", "passed": False, "detail": "Invalid JSON output"}])),
         ("er_3", run_id, "case_demo_003", "qwen2.5-3b-base", '{"decision":"approve","reason_code":"WARRANTY_24M","customer_reply":"Covered under warranty."}', 1, 1.0, 237, 0.000014, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
-        ("er_4", run_id, "case_demo_001", "qwen2.5-3b-owned-v1", traces[0][15], 1, 1.0, 252, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
-        ("er_5", run_id, "case_demo_002", "qwen2.5-3b-owned-v1", traces[1][15], 1, 1.0, 244, 0.000016, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
-        ("er_6", run_id, "case_demo_003", "qwen2.5-3b-owned-v1", traces[2][7], 1, 1.0, 258, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
-        ("er_7", run_id, "case_demo_001", "llama3.2-3b-carried-v2", traces[0][15], 1, 1.0, 210, 0.000014, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
-        ("er_8", run_id, "case_demo_002", "llama3.2-3b-carried-v2", traces[1][15], 1, 1.0, 206, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
-        ("er_9", run_id, "case_demo_003", "llama3.2-3b-carried-v2", traces[2][7], 1, 1.0, 208, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
+        ("er_4", run_id, "case_demo_001", "qwen2.5-3b-owned-v1", traces[0][17], 1, 1.0, 252, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
+        ("er_5", run_id, "case_demo_002", "qwen2.5-3b-owned-v1", traces[1][17], 1, 1.0, 244, 0.000016, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
+        ("er_6", run_id, "case_demo_003", "qwen2.5-3b-owned-v1", traces[2][9], 1, 1.0, 258, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
+        ("er_7", run_id, "case_demo_001", "llama3.2-3b-carried-v2", traces[0][17], 1, 1.0, 210, 0.000014, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
+        ("er_8", run_id, "case_demo_002", "llama3.2-3b-carried-v2", traces[1][17], 1, 1.0, 206, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
+        ("er_9", run_id, "case_demo_003", "llama3.2-3b-carried-v2", traces[2][9], 1, 1.0, 208, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
     ]
     conn.executemany(
         """
@@ -712,5 +879,10 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         seeded_results,
+    )
+
+    conn.execute(
+        "INSERT INTO audit_logs (id, actor, action, resource, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("aud_demo_001", "workspace", "deployment.seeded", "refund-triage-prod", json.dumps({"primary": "qwen2.5-3b-owned-v1", "canary": "llama3.2-3b-carried-v2"}), _ts(5)),
     )
     conn.commit()
