@@ -98,7 +98,7 @@ export function TracesPage({ suites, workflows, onUpdated, notify, onNavigatePla
   };
 
   const statusBadge = (s: string) => {
-    if (s === 'corrected') return <span className="badge badge-purple">corrected</span>;
+    if (s === 'corrected') return <span className="badge badge-orange">corrected</span>;
     if (s === 'passed') return <span className="badge badge-green">passed</span>;
     if (s === 'failed') return <span className="badge badge-red">failed</span>;
     return <span className="badge badge-amber">unreviewed</span>;
@@ -111,12 +111,12 @@ export function TracesPage({ suites, workflows, onUpdated, notify, onNavigatePla
           <div className="page-eyebrow">Observe &amp; Curate</div>
           <h1 className="page-title">Production Traces &amp; Failure Triage</h1>
           <p className="page-desc">
-            Inspect every prompt captured through the gateway, write domain-expert corrections, and promote regressions into permanent Eval Suites.
+            Inspect captured gateway calls, author expert corrections, and promote regressions into permanent Eval Suites.
           </p>
         </div>
         <div className="row-wrap">
           <div style={{ position: 'relative', width: 220 }}>
-            <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
+            <Search size={14} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
             <input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -149,18 +149,18 @@ export function TracesPage({ suites, workflows, onUpdated, notify, onNavigatePla
 
       {traces.length === 0 ? (
         <div className="empty-state">
-          <Activity size={28} color="#8896ab" />
+          <Activity size={26} color="#71717a" />
           <h3>No Traces Captured Yet</h3>
-          <p>Run a completion in the Playground or send traffic to <span className="mono">/v1/chat/completions</span> to inspect traces here.</p>
+          <p>Run a completion in Playground or send traffic to <span className="mono">/v1/chat/completions</span>.</p>
           <button className="btn btn-primary" onClick={onNavigatePlayground}>
             Open Playground
           </button>
         </div>
       ) : (
         <div className="split-layout">
-          <div className="card">
-            <div className="card-title">
-              <span>Captured Traces ({traces.length})</span>
+          <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+            <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15 }}>
+              Captured Traces ({traces.length})
             </div>
             <div className="table-wrap">
               <table>
@@ -182,16 +182,16 @@ export function TracesPage({ suites, workflows, onUpdated, notify, onNavigatePla
                     >
                       <td>
                         <div className="row" style={{ gap: 6, marginBottom: 2 }}>
-                          <span style={{ fontWeight: 600, fontSize: 12.5, color: '#c7d2fe' }}>{t.workflow}</span>
+                          <span style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--yc-orange)' }}>{t.workflow}</span>
                           <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t.id}</span>
                         </div>
-                        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 270, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 250, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {t.user_prompt}
                         </div>
                       </td>
                       <td style={{ fontSize: 12 }}>{t.model_name || t.model_id}</td>
                       <td>{statusBadge(t.status)}</td>
-                      <td className="mono" style={{ fontSize: 12, color: '#34d399' }}>
+                      <td className="mono" style={{ fontSize: 12, color: 'var(--green)' }}>
                         ${t.estimated_cost_usd.toFixed(5)}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
@@ -291,8 +291,8 @@ export function TracesPage({ suites, workflows, onUpdated, notify, onNavigatePla
                 </div>
 
                 <div className="card-subtle field">
-                  <label style={{ color: '#c7d2fe' }}>
-                    <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                  <label style={{ color: 'var(--text)' }}>
+                    <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 5, color: 'var(--yc-orange)' }} />
                     Promote to Eval Suite (Locks in Regression Protection)
                   </label>
                   <div className="grid-2" style={{ marginTop: 8 }}>
