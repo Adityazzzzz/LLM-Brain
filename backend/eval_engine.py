@@ -1,4 +1,4 @@
-"""Deterministic workflow eval runner & cross-model carry-forward benchmark engine."""
+"""Deterministic + optional LLM-as-a-Judge workflow eval runner."""
 
 from __future__ import annotations
 
@@ -22,10 +22,46 @@ def _parse_json_output(output_text: str, strict: bool = True) -> tuple[Any | Non
         return None, f"Invalid JSON: {exc.msg}"
 
 
-def evaluate_assertions(output_text: str, assertions: list[dict[str, Any]]) -> tuple[bool, float, list[dict[str, Any]]]:
-    """Evaluate all configured deterministic assertions against model output."""
+def _run_llm_judge(
+    conn: sqlite3.Connection,
+    judge_model_id: str,
+    rubric: str,
+    user_prompt: str,
+    output_text: str,
+) -> tuple[bool, str]:
+    judge_row = conn.execute("SELECT * FROM models WHERE id = ?", (judge_model_id,)).fetchone()
+    if not judge_row:
+        return False, f"Judge model '{judge_model_id}' not found"
+    judge_sys = (
+        "You are a strict QA judge. Return JSON only: {\"pass\": true|false, \"reason\": \"short explanation\"}."
+    )
+    judge_user = (
+        f"Rubric: {rubric}\n\nUser Input: {user_prompt}\n\nModel Output: {output_text}\n\nDoes output satisfy the rubric?"
+    )
+    res = run_chat_completion(
+        dict(judge_row),
+        [{"role": "system", "content": judge_sys}, {"role": "user", "content": judge_user}],
+        conn=conn,
+    )
+    parsed, _ = _parse_json_output(res["content"], strict=False)
+    if isinstance(parsed, dict) and "pass" in parsed:
+        ok = bool(parsed["pass"])
+        return ok, str(parsed.get("reason") or ("Judge passed" if ok else "Judge failed"))
+    # Fallback heuristic if simulator judge returned structured answer
+    ok = '"status": "ok"' in res["content"].lower() or "verified" in res["content"].lower()
+    return ok, f"Judge response: {res['content'][:120]}"
+
+
+def evaluate_assertions(
+    output_text: str,
+    assertions: list[dict[str, Any]],
+    conn: sqlite3.Connection | None = None,
+    user_prompt: str = "",
+) -> tuple[bool, float, list[dict[str, Any]]]:
+    """Evaluate all configured deterministic and optional LLM-judge assertions."""
     if not assertions:
-        return True, 1.0, [{"type": "non_empty", "passed": bool(output_text.strip()), "detail": "No explicit assertions; checked non-empty output."}]
+        ok = bool(output_text.strip())
+        return ok, 1.0 if ok else 0.0, [{"type": "non_empty", "passed": ok, "detail": "Non-empty check"}]
 
     details: list[dict[str, Any]] = []
     passed_count = 0
@@ -51,6 +87,32 @@ def evaluate_assertions(output_text: str, assertions: list[dict[str, Any]]) -> t
                 missing = [k for k in required_keys if k not in parsed]
                 ok = len(missing) == 0
                 detail = "All required keys present" if ok else f"Missing keys: {', '.join(missing)}"
+
+        elif rtype == "json_schema":
+            # Lightweight field-type verification: {"type": "json_schema", "types": {"total_usd": "number", "risk_flag": "boolean"}}
+            parsed, err = _parse_json_output(output_text, strict=False)
+            expected_types = rule.get("types") or {}
+            if not isinstance(parsed, dict):
+                ok = False
+                detail = err or "Expected JSON object"
+            else:
+                mismatches = []
+                for k, tname in expected_types.items():
+                    if k not in parsed:
+                        mismatches.append(f"missing {k}")
+                        continue
+                    v = parsed[k]
+                    valid_type = (
+                        (tname == "string" and isinstance(v, str))
+                        or (tname == "number" and isinstance(v, (int, float)) and not isinstance(v, bool))
+                        or (tname == "boolean" and isinstance(v, bool))
+                        or (tname == "array" and isinstance(v, list))
+                        or (tname == "object" and isinstance(v, dict))
+                    )
+                    if not valid_type:
+                        mismatches.append(f"{k} expected {tname}")
+                ok = len(mismatches) == 0
+                detail = "Schema types matched" if ok else "; ".join(mismatches)
 
         elif rtype == "exact_field":
             parsed, err = _parse_json_output(output_text, strict=False)
@@ -88,9 +150,14 @@ def evaluate_assertions(output_text: str, assertions: list[dict[str, Any]]) -> t
             ok = len(output_text) <= limit
             detail = f"Length {len(output_text)} <= {limit}" if ok else f"Length {len(output_text)} exceeds {limit}"
 
+        elif rtype == "llm_judge" and conn is not None:
+            judge_id = str(rule.get("judge_model_id") or "")
+            rubric = str(rule.get("rubric") or rule.get("text") or "Accurate and policy-compliant")
+            ok, detail = _run_llm_judge(conn, judge_id, rubric, user_prompt, output_text)
+
         else:
             ok = True
-            detail = f"Skipped unknown assertion type '{rtype}'"
+            detail = f"Skipped assertion type '{rtype}'"
 
         if ok:
             passed_count += 1
@@ -102,7 +169,6 @@ def evaluate_assertions(output_text: str, assertions: list[dict[str, Any]]) -> t
 
 
 def execute_eval_suite(conn: sqlite3.Connection, suite_id: str, model_ids: list[str]) -> dict[str, Any]:
-    """Run all cases in an eval suite across each requested model and persist results."""
     suite = conn.execute("SELECT * FROM eval_suites WHERE id = ?", (suite_id,)).fetchone()
     if not suite:
         raise ValueError(f"Eval suite '{suite_id}' not found")
@@ -137,7 +203,12 @@ def execute_eval_suite(conn: sqlite3.Connection, suite_id: str, model_ids: list[
 
             completion = run_chat_completion(model, messages, conn=conn)
             assertions = json.loads(case["assertions_json"] or "[]")
-            passed, score, details = evaluate_assertions(completion["content"], assertions)
+            passed, score, details = evaluate_assertions(
+                completion["content"],
+                assertions,
+                conn=conn,
+                user_prompt=case["user_prompt"],
+            )
 
             if passed:
                 passed_total += 1
