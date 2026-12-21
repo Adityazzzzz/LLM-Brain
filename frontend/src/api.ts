@@ -1,7 +1,9 @@
 import type {
+  ApiKeyItem,
   CatalogResponse,
   DatasetDetail,
   DatasetItem,
+  DeploymentItem,
   EvalRunDetail,
   EvalSuite,
   ModelItem,
@@ -38,10 +40,31 @@ export const api = {
     request<{ ok: boolean; latency_ms?: number; mode?: string }>(`/api/models/${id}/test`, { method: 'POST' }),
   deleteModel: (id: string) => request<{ deleted: boolean }>(`/api/models/${id}`, { method: 'DELETE' }),
 
+  getDeployments: () => request<{ deployments: DeploymentItem[] }>('/api/deployments'),
+  upsertDeployment: (payload: Partial<DeploymentItem>) =>
+    request<{ deployment: DeploymentItem }>('/api/deployments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  promoteDeployment: (alias: string, candidateModelId: string) =>
+    request<{ promoted: boolean; deployment: DeploymentItem }>(
+      `/api/deployments/${encodeURIComponent(alias)}/promote`,
+      { method: 'POST', body: JSON.stringify({ candidate_model_id: candidateModelId }) }
+    ),
+  deleteDeployment: (alias: string) =>
+    request<{ deleted: boolean }>(`/api/deployments/${encodeURIComponent(alias)}`, { method: 'DELETE' }),
+
+  getApiKeys: () => request<{ keys: ApiKeyItem[]; auth_required: boolean }>('/api/keys'),
+  createApiKey: (payload: { name: string; workflow_scope: string }) =>
+    request<{ key: ApiKeyItem }>('/api/keys', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteApiKey: (id: string) => request<{ deleted: boolean }>(`/api/keys/${id}`, { method: 'DELETE' }),
+
   getTraces: (status = 'all', workflow = 'all', q = '') =>
     request<{ traces: TraceItem[] }>(
       `/api/traces?status=${encodeURIComponent(status)}&workflow=${encodeURIComponent(workflow)}&q=${encodeURIComponent(q)}`
     ),
+  importTraces: (payload: { jsonl: string; workflow: string; model_id: string }) =>
+    request<{ imported: number }>('/api/traces/import', { method: 'POST', body: JSON.stringify(payload) }),
   deleteTrace: (id: string) => request<{ deleted: boolean }>(`/api/traces/${id}`, { method: 'DELETE' }),
   reviewTrace: (
     traceId: string,
@@ -109,6 +132,11 @@ export const api = {
       '/api/finetune/train',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
+  deployOllama: (payload: { model_id: string; ollama_name: string; ollama_url: string }) =>
+    request<{ ok: boolean; ollama_model?: string; error?: string }>('/api/finetune/deploy-ollama', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   exportFinetune: (payload: { base_model: string; dataset_id: string; lora_rank: number; epochs: number }) =>
     request<{ base_model: string; dataset_name: string; train_script: string; notebook_json: string }>(
@@ -142,6 +170,9 @@ export const api = {
       forgeiq: {
         trace_id: string;
         workflow: string;
+        route_alias?: string;
+        routed_model_id?: string;
+        fallback_used?: boolean;
         latency_ms: number;
         estimated_cost_usd: number;
         rented_equiv_cost_usd: number;
