@@ -27,16 +27,13 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
   const [caseTitle, setCaseTitle] = useState('');
   const [caseSysPrompt, setCaseSysPrompt] = useState('');
   const [casePrompt, setCasePrompt] = useState('');
-  const [assertions, setAssertions] = useState<EvalAssertion[]>([
-    { type: 'json_valid', strict: true },
-  ]);
+  const [assertions, setAssertions] = useState<EvalAssertion[]>([{ type: 'json_valid', strict: true }]);
   const [newAssertType, setNewAssertType] = useState('exact_field');
   const [newAssertKey, setNewAssertKey] = useState('');
   const [newAssertVal, setNewAssertVal] = useState('');
 
   const suite = suites.find((s) => s.id === selectedSuiteId) || suites[0] || null;
 
-  // Dynamically initialize selected models from live DB registry
   useEffect(() => {
     const validIds = new Set(models.map((m) => m.id));
     setSelectedModels((prev) => {
@@ -62,9 +59,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
   }, [suite?.id, suite?.recent_runs]);
 
   const toggleModel = (id: string) => {
-    setSelectedModels((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+    setSelectedModels((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const handleRunMatrix = async () => {
@@ -169,7 +164,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
           <div className="page-eyebrow">Evaluate &amp; Carry Forward</div>
           <h1 className="page-title">Eval Suites &amp; Cross-Model Matrix</h1>
           <p className="page-desc">
-            Benchmark open-weight base models, your fine-tuned owned LoRAs, and next-gen base models side-by-side across your workflow assertions.
+            Benchmark raw open weights, your owned LoRA checkpoints, and newer base models side-by-side.
           </p>
         </div>
         <button className="btn btn-primary" onClick={() => setShowNewSuite((v) => !v)}>
@@ -178,7 +173,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
       </div>
 
       {showNewSuite && (
-        <div className="card" style={{ marginBottom: 16 }}>
+        <div className="card" style={{ marginBottom: 18 }}>
           <div className="card-title">Create Workflow Eval Suite</div>
           <div className="grid-2">
             <div className="field">
@@ -203,7 +198,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
 
       {suites.length === 0 ? (
         <div className="empty-state">
-          <FlaskConical size={28} color="#8896ab" />
+          <FlaskConical size={26} color="#71717a" />
           <h3>No Eval Suites Yet</h3>
           <p>Create your first workflow Eval Suite to test open-weight models against deterministic business rules.</p>
           <button className="btn btn-primary" onClick={() => setShowNewSuite(true)}>
@@ -211,16 +206,17 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
           </button>
         </div>
       ) : (
-        <div className="split-layout" style={{ gridTemplateColumns: '290px 1fr' }}>
-          <div className="card">
-            <div className="card-title">Eval Suites ({suites.length})</div>
-            <div className="nav-list">
+        <div className="split-layout" style={{ gridTemplateColumns: '280px 1fr' }}>
+          <div className="card" style={{ padding: 14 }}>
+            <div className="card-title" style={{ padding: '4px 6px', marginBottom: 10 }}>
+              Eval Suites ({suites.length})
+            </div>
+            <div className="suite-list">
               {suites.map((s) => (
                 <div
                   key={s.id}
-                  className={`nav-btn ${suite?.id === s.id ? 'active' : ''}`}
+                  className={`suite-item ${suite?.id === s.id ? 'active' : ''}`}
                   onClick={() => setSelectedSuiteId(s.id)}
-                  style={{ cursor: 'pointer' }}
                 >
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 13 }}>{s.name}</div>
@@ -243,7 +239,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             {suite && (
               <>
                 <div className="card">
@@ -270,7 +266,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
 
                   <label style={{ marginTop: 8 }}>Select Models to Benchmark ({selectedModels.length} selected)</label>
                   {models.length === 0 ? (
-                    <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Register at least one model in Playground &amp; Models first.</p>
+                    <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Register at least one model in Playground first.</p>
                   ) : (
                     <div className="row-wrap">
                       {models.map((m) => {
@@ -312,7 +308,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
                       <label>Assertions ({assertions.length})</label>
                       <div className="row-wrap" style={{ marginBottom: 10 }}>
                         {assertions.map((a, idx) => (
-                          <span key={idx} className="badge badge-purple">
+                          <span key={idx} className="badge badge-orange">
                             {a.type}
                             {a.key ? `(${a.key}=${String(a.value)})` : a.text ? `("${a.text}")` : a.keys ? `(${a.keys.join(',')})` : ''}
                             <button
@@ -381,7 +377,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
                             ))}
                           </select>
                         )}
-                        <span className="badge badge-cyan mono">{activeRun?.id}</span>
+                        <span className="badge badge-neutral mono">{activeRun?.id}</span>
                       </div>
                     </div>
 
@@ -394,7 +390,7 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
                             style={{
                               fontSize: 24,
                               margin: '4px 0',
-                              color: s.pass_rate >= 90 ? '#34d399' : s.pass_rate >= 60 ? '#fbbf24' : '#fb7185',
+                              color: s.pass_rate >= 90 ? 'var(--green)' : s.pass_rate >= 60 ? 'var(--amber)' : 'var(--red)',
                             }}
                           >
                             {s.pass_rate}%
@@ -453,10 +449,12 @@ export function EvalsPage({ suites, models, onRefresh, notify }: Props) {
                   </div>
                 )}
 
-                <div className="card">
-                  <div className="card-title">Suite Cases ({suite.cases.length})</div>
+                <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+                  <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15 }}>
+                    Suite Cases ({suite.cases.length})
+                  </div>
                   {suite.cases.length === 0 ? (
-                    <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                    <p style={{ padding: 18, margin: 0, color: 'var(--text-muted)', fontSize: 13 }}>
                       No cases in this suite yet. Click <strong>Add Case</strong> above or promote a failed trace.
                     </p>
                   ) : (
