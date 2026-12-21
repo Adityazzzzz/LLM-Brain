@@ -5,20 +5,22 @@ import {
   Copy,
   FileWarning,
   RotateCcw,
+  ShieldAlert,
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { ModelItem, OverviewResponse, TrainingJob } from '../types';
+import type { DeepAnalytics, ModelItem, OverviewResponse, TrainingJob } from '../types';
 
 interface Props {
   overview: OverviewResponse | null;
+  analytics: DeepAnalytics | null;
   models: ModelItem[];
   jobs: TrainingJob[];
-  onNavigate: (tab: 'traces' | 'evals' | 'datasets' | 'playground') => void;
+  onNavigate: (tab: 'deployments' | 'prompts' | 'traces' | 'evals' | 'datasets') => void;
   onResetWorkspace: (mode: 'blank' | 'demo') => Promise<void>;
 }
 
-export function OverviewPage({ overview, models, jobs, onNavigate, onResetWorkspace }: Props) {
+export function OverviewPage({ overview, analytics, models, jobs, onNavigate, onResetWorkspace }: Props) {
   const m = overview?.metrics;
   const summaryEntries = Object.entries(overview?.latest_eval_run?.summary || {});
 
@@ -62,7 +64,7 @@ export function OverviewPage({ overview, models, jobs, onNavigate, onResetWorksp
 
 client = OpenAI(
     base_url="${originUrl}/v1",
-    api_key="forgeiq-local"
+    api_key="fk_live_your_key"
 )
 
 response = client.chat.completions.create(
@@ -77,14 +79,16 @@ response = client.chat.completions.create(
     setTimeout(() => setCopiedSdk(false), 1500);
   };
 
+  const lat = analytics?.latency_percentiles;
+
   return (
     <div>
       <div className="page-header">
         <div>
-          <div className="page-eyebrow">YC Winter 2027 RFS #1</div>
+          <div className="page-eyebrow">YC Winter 2027 RFS #1 • Enterprise Control Plane</div>
           <h1 className="page-title">Own Your Intelligence</h1>
           <p className="page-desc">
-            Turn production workflows into evals, domain expertise into training data, and carry intelligence forward onto every new open-weight base model.
+            Unified gateway routing, PII guardrails, failure clustering, blind Elo arena, synthetic distillation, and eval-gated model ownership.
           </p>
         </div>
         <div className="row-wrap">
@@ -94,13 +98,12 @@ response = client.chat.completions.create(
           <button className="btn btn-sm" onClick={() => onResetWorkspace('demo')}>
             <RotateCcw size={13} /> Sample Data
           </button>
-          <button className="btn btn-primary" onClick={() => onNavigate('playground')}>
-            <Sparkles size={14} /> Open Live Proxy
+          <button className="btn btn-primary" onClick={() => onNavigate('prompts')}>
+            <Sparkles size={14} /> Open Proxy Lab
           </button>
         </div>
       </div>
 
-      {/* Single flat editorial metric strip instead of 4 dark floating boxes */}
       <div className="metric-strip">
         <div className="metric-cell">
           <div className="stat-label">Rent vs. Own Savings</div>
@@ -113,24 +116,28 @@ response = client.chat.completions.create(
         </div>
 
         <div className="metric-cell">
-          <div className="stat-label">Captured Traces</div>
-          <div className="stat-value">{m?.total_traces ?? 0}</div>
+          <div className="stat-label">Latency (P50 / P95 / P99)</div>
+          <div className="stat-value mono" style={{ fontSize: 22 }}>
+            {lat ? `${lat.p50_ms} / ${lat.p95_ms} / ${lat.p99_ms}ms` : '—'}
+          </div>
           <div className="stat-sub">
-            {m?.corrected_count ?? 0} corrected • {m?.failed_count ?? 0} failed
+            Across {m?.total_traces ?? 0} captured traces
           </div>
         </div>
 
         <div className="metric-cell">
-          <div className="stat-label">Eval Coverage</div>
+          <div className="stat-label">Eval &amp; Guardrail Coverage</div>
           <div className="stat-value">{m?.eval_cases ?? 0} cases</div>
-          <div className="stat-sub">Across {m?.eval_suites ?? 0} eval suites</div>
+          <div className="stat-sub">
+            {m?.eval_suites ?? 0} suites • {analytics?.guardrail_total_hits ?? 0} PII/secret hits caught
+          </div>
         </div>
 
         <div className="metric-cell">
-          <div className="stat-label">Owned Checkpoints</div>
-          <div className="stat-value">{m?.owned_models ?? 0}</div>
+          <div className="stat-label">Owned Intelligence Assets</div>
+          <div className="stat-value">{m?.owned_models ?? 0} models</div>
           <div className="stat-sub">
-            {jobs.length} training runs • {m?.datasets_compiled ?? 0} datasets
+            {m?.prompts_count ?? 0} prompt vers • {jobs.length} train runs • {m?.deployments_count ?? 0} routes
           </div>
         </div>
       </div>
@@ -229,6 +236,151 @@ response = client.chat.completions.create(
               ${(roi.savedMonthly * 12).toLocaleString(undefined, { maximumFractionDigits: 0 })}/yr
             </span>
           </div>
+        </div>
+      </div>
+
+      {/* Deep Observability Grid: Workflow Cost Attribution + Failure Clusters */}
+      <div className="grid-2" style={{ marginBottom: 20 }}>
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15 }}>
+            Workflow Cost &amp; Error Attribution
+          </div>
+          {!analytics?.workflow_breakdown?.length ? (
+            <p style={{ padding: 18, margin: 0, color: 'var(--text-muted)', fontSize: 13 }}>No workflow telemetry yet.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Workflow</th>
+                    <th>Calls</th>
+                    <th>Error Rate</th>
+                    <th>Tokens</th>
+                    <th>Actual Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {analytics.workflow_breakdown.map((w) => (
+                    <tr key={w.workflow}>
+                      <td className="mono" style={{ fontWeight: 600, color: 'var(--yc-orange)' }}>{w.workflow}</td>
+                      <td className="mono">{w.total}</td>
+                      <td>
+                        <span className={`badge ${w.error_rate_pct > 25 ? 'badge-red' : 'badge-green'}`}>
+                          {w.error_rate_pct}%
+                        </span>
+                      </td>
+                      <td className="mono">{w.tokens.toLocaleString()}</td>
+                      <td className="mono">${w.actual_cost_usd.toFixed(5)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span className="row"><ShieldAlert size={15} color="#fb651e" /> Failure Clusters &amp; Unpromoted Gaps</span>
+            <button className="btn btn-sm" onClick={() => onNavigate('traces')}>Triage</button>
+          </div>
+          {!analytics?.failure_clusters?.length ? (
+            <p style={{ padding: 18, margin: 0, color: 'var(--text-muted)', fontSize: 13 }}>No failure clusters detected.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Workflow / Category</th>
+                    <th>Model</th>
+                    <th>Count</th>
+                    <th>Unpromoted</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {analytics.failure_clusters.map((fc, idx) => (
+                    <tr key={idx}>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{fc.failure_category}</div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{fc.workflow}</div>
+                      </td>
+                      <td style={{ fontSize: 12.5 }}>{fc.model_name}</td>
+                      <td className="mono">{fc.count}</td>
+                      <td>
+                        {fc.unpromoted_count > 0 ? (
+                          <span className="badge badge-amber">{fc.unpromoted_count} needs eval</span>
+                        ) : (
+                          <span className="badge badge-green">Covered</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Elo Leaderboard + Audit Trail */}
+      <div className="grid-2" style={{ marginBottom: 20 }}>
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>Blind Arena Elo Leaderboard</span>
+            <button className="btn btn-sm" onClick={() => onNavigate('traces')}>Vote in Arena</button>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Tier</th>
+                  <th>Elo</th>
+                  <th>Avg Latency</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(analytics?.elo_leaderboard || []).map((mdl) => (
+                  <tr key={mdl.id}>
+                    <td style={{ fontWeight: 600 }}>{mdl.name}</td>
+                    <td><span className="badge badge-neutral">{mdl.tier}</span></td>
+                    <td className="mono" style={{ fontWeight: 700, color: 'var(--yc-orange)' }}>{mdl.elo_rating}</td>
+                    <td className="mono">{mdl.avg_latency_ms}ms</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15 }}>
+            Governance Audit Stream
+          </div>
+          {!analytics?.audit_logs?.length ? (
+            <p style={{ padding: 18, margin: 0, color: 'var(--text-muted)', fontSize: 13 }}>No audit events recorded yet.</p>
+          ) : (
+            <div className="table-wrap" style={{ maxHeight: 240, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Action</th>
+                    <th>Resource</th>
+                    <th>Time</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {analytics.audit_logs.slice(0, 8).map((a) => (
+                    <tr key={a.id}>
+                      <td className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{a.action}</td>
+                      <td className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>{a.resource}</td>
+                      <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{a.created_at.replace('T', ' ').slice(0, 19)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
 
