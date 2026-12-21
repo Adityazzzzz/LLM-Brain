@@ -1,0 +1,192 @@
+export interface ModelItem {
+  id: string;
+  name: string;
+  base_model: string;
+  provider_type: 'simulator' | 'openai_compat';
+  endpoint_url: string;
+  api_key_env: string;
+  tier: 'rented_frontier' | 'open_base' | 'owned_lora';
+  status: 'active' | 'candidate' | 'archived';
+  cost_per_1m_input: number;
+  cost_per_1m_output: number;
+  avg_latency_ms: number;
+  adapter_version: string;
+  parent_model_id: string;
+  notes: string;
+  adapter_dataset_id?: string;
+  modelfile_text?: string;
+  created_at: string;
+}
+
+export interface TraceItem {
+  id: string;
+  workflow: string;
+  model_id: string;
+  model_name?: string;
+  model_tier?: string;
+  system_prompt: string;
+  user_prompt: string;
+  assistant_output: string;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: number;
+  rented_equiv_cost_usd: number;
+  status: 'unreviewed' | 'passed' | 'failed' | 'corrected';
+  failure_category: string;
+  expert_correction: string;
+  expert_notes: string;
+  promoted_to_eval_id: string;
+  created_at: string;
+}
+
+export interface EvalAssertion {
+  type: string;
+  strict?: boolean;
+  keys?: string[];
+  key?: string;
+  value?: string | number | boolean;
+  text?: string;
+  pattern?: string;
+  limit?: number;
+}
+
+export interface EvalCase {
+  id: string;
+  suite_id: string;
+  title: string;
+  system_prompt: string;
+  user_prompt: string;
+  reference_output: string;
+  assertions: EvalAssertion[];
+  source_trace_id: string;
+  created_at: string;
+}
+
+export interface EvalModelSummary {
+  model_name?: string;
+  tier?: string;
+  pass_rate: number;
+  passed: number;
+  total: number;
+  avg_latency_ms: number;
+  total_cost_usd: number;
+}
+
+export interface EvalSuite {
+  id: string;
+  name: string;
+  workflow: string;
+  description: string;
+  created_at: string;
+  cases: EvalCase[];
+  recent_runs: Array<{
+    id: string;
+    summary: Record<string, EvalModelSummary>;
+    created_at: string;
+  }>;
+}
+
+export interface EvalRunDetail {
+  id: string;
+  suite_id: string;
+  summary: Record<string, EvalModelSummary>;
+  created_at: string;
+  results: Array<{
+    id: string;
+    case_id: string;
+    case_title: string;
+    user_prompt: string;
+    model_id: string;
+    model_name: string;
+    output_text: string;
+    passed: number;
+    score: number;
+    latency_ms: number;
+    cost_usd: number;
+    assertion_details: Array<{ type: string; passed: boolean; detail: string }>;
+  }>;
+}
+
+export interface DatasetItem {
+  id: string;
+  name: string;
+  workflow: string;
+  sft_count: number;
+  dpo_count: number;
+  eval_holdout_count: number;
+  created_at: string;
+  sft_preview: unknown[];
+  dpo_preview: unknown[];
+}
+
+export interface DatasetDetail extends DatasetItem {
+  sft_records: unknown[];
+  dpo_records: unknown[];
+}
+
+export interface TrainingJob {
+  id: string;
+  model_id: string;
+  model_name?: string;
+  base_model: string;
+  dataset_id: string;
+  dataset_name?: string;
+  sft_examples: number;
+  dpo_pairs: number;
+  lora_rank: number;
+  epochs: number;
+  final_loss: number;
+  status: string;
+  created_at: string;
+}
+
+export interface CatalogResponse {
+  base_models: Array<{
+    id: string;
+    label: string;
+    params: string;
+    vram_qlora_gb: number;
+    cost_in: number;
+    cost_out: number;
+    ollama_tag: string;
+  }>;
+  provider_presets: Array<{
+    id: string;
+    label: string;
+    endpoint_url: string;
+    api_key_env: string;
+  }>;
+  workflows: string[];
+  templates: Array<{
+    title: string;
+    workflow: string;
+    system_prompt: string;
+    user_prompt: string;
+  }>;
+}
+
+export interface OverviewResponse {
+  metrics: {
+    total_traces: number;
+    corrected_count: number;
+    failed_count: number;
+    passed_count: number;
+    unreviewed_count: number;
+    eval_suites: number;
+    eval_cases: number;
+    datasets_compiled: number;
+    training_jobs: number;
+    owned_models: number;
+    actual_cost_usd: number;
+    rented_equiv_cost_usd: number;
+    savings_pct: number;
+  };
+  workflows: string[];
+  latest_eval_run: {
+    id: string;
+    suite_id: string;
+    summary: Record<string, EvalModelSummary>;
+    created_at: string;
+  } | null;
+}
