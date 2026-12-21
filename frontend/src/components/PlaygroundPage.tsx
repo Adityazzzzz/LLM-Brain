@@ -11,6 +11,7 @@ interface Props {
   catalog: CatalogResponse | null;
   onRefresh: () => Promise<void>;
   notify: (msg: string) => void;
+  embedded?: boolean;
 }
 
 interface PlaygroundResult {
@@ -21,7 +22,7 @@ interface PlaygroundResult {
   traceId: string;
 }
 
-export function PlaygroundPage({ models, deployments, suites, catalog, onRefresh, notify }: Props) {
+export function PlaygroundPage({ models, deployments, suites, catalog, onRefresh, notify, embedded = false }: Props) {
   const presets = catalog?.provider_presets || [];
   const templates = catalog?.templates || [];
 
@@ -164,15 +165,17 @@ export function PlaygroundPage({ models, deployments, suites, catalog, onRefresh
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <div className="page-eyebrow">Proxy &amp; Registry</div>
-          <h1 className="page-title">Live Proxy Playground &amp; Model Registry</h1>
-          <p className="page-desc">
-            Compare base vs. owned models side-by-side, capture live traces, flag outputs immediately, or connect local Ollama / vLLM / Groq endpoints.
-          </p>
+      {!embedded && (
+        <div className="page-header">
+          <div>
+            <div className="page-eyebrow">Proxy &amp; Registry</div>
+            <h1 className="page-title">Live Proxy Playground &amp; Model Registry</h1>
+            <p className="page-desc">
+              Compare base vs. owned models side-by-side, capture live traces, flag outputs immediately, or connect local Ollama / vLLM / Groq endpoints.
+            </p>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-title">
