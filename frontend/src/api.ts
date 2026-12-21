@@ -1,15 +1,21 @@
 import type {
   ApiKeyItem,
+  ArenaMatch,
   CatalogResponse,
   DatasetDetail,
   DatasetItem,
+  DeepAnalytics,
   DeploymentItem,
   EvalRunDetail,
   EvalSuite,
+  GuardrailPolicy,
   ModelItem,
   OverviewResponse,
+  PromptItem,
+  ReplayRun,
   TraceItem,
   TrainingJob,
+  WebhookItem,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -27,6 +33,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getCatalog: () => request<CatalogResponse>('/api/catalog'),
   getOverview: () => request<OverviewResponse>('/api/overview'),
+  getDeepAnalytics: () => request<DeepAnalytics>('/api/analytics/deep'),
   resetWorkspace: (mode: 'blank' | 'demo') =>
     request<{ ok: boolean; mode: string }>('/api/workspace/reset', {
       method: 'POST',
@@ -39,6 +46,20 @@ export const api = {
   testModel: (id: string) =>
     request<{ ok: boolean; latency_ms?: number; mode?: string }>(`/api/models/${id}/test`, { method: 'POST' }),
   deleteModel: (id: string) => request<{ deleted: boolean }>(`/api/models/${id}`, { method: 'DELETE' }),
+
+  getPrompts: () => request<{ prompts: PromptItem[] }>('/api/prompts'),
+  createPrompt: (payload: {
+    workflow: string;
+    name: string;
+    system_prompt: string;
+    output_schema?: Record<string, string>;
+    temperature?: number;
+    max_tokens?: number;
+    changelog?: string;
+    activate?: boolean;
+  }) => request<{ prompt: PromptItem }>('/api/prompts', { method: 'POST', body: JSON.stringify(payload) }),
+  activatePrompt: (id: string) => request<{ activated: string }>(`/api/prompts/${id}/activate`, { method: 'POST' }),
+  deletePrompt: (id: string) => request<{ deleted: boolean }>(`/api/prompts/${id}`, { method: 'DELETE' }),
 
   getDeployments: () => request<{ deployments: DeploymentItem[] }>('/api/deployments'),
   upsertDeployment: (payload: Partial<DeploymentItem>) =>
@@ -53,6 +74,26 @@ export const api = {
     ),
   deleteDeployment: (alias: string) =>
     request<{ deleted: boolean }>(`/api/deployments/${encodeURIComponent(alias)}`, { method: 'DELETE' }),
+
+  getReplays: () => request<{ replays: ReplayRun[] }>('/api/replays'),
+  replayDeployment: (alias: string, candidateModelId: string, limit = 10) =>
+    request<{ replay: ReplayRun }>(`/api/deployments/${encodeURIComponent(alias)}/replay`, {
+      method: 'POST',
+      body: JSON.stringify({ candidate_model_id: candidateModelId, limit }),
+    }),
+
+  getGuardrails: () => request<{ policies: GuardrailPolicy[] }>('/api/guardrails'),
+  createGuardrail: (payload: { name: string; rule_type: string; pattern: string; action: string }) =>
+    request<{ policy: GuardrailPolicy }>('/api/guardrails', { method: 'POST', body: JSON.stringify(payload) }),
+  updateGuardrail: (id: string, payload: Partial<GuardrailPolicy>) =>
+    request<{ policy: GuardrailPolicy }>(`/api/guardrails/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteGuardrail: (id: string) => request<{ deleted: boolean }>(`/api/guardrails/${id}`, { method: 'DELETE' }),
+
+  getWebhooks: () => request<{ webhooks: WebhookItem[] }>('/api/webhooks'),
+  createWebhook: (payload: { name: string; url: string; events: string[] }) =>
+    request<{ webhook: WebhookItem }>('/api/webhooks', { method: 'POST', body: JSON.stringify(payload) }),
+  testWebhook: (id: string) => request<{ webhook: WebhookItem }>(`/api/webhooks/${id}/test`, { method: 'POST' }),
+  deleteWebhook: (id: string) => request<{ deleted: boolean }>(`/api/webhooks/${id}`, { method: 'DELETE' }),
 
   getApiKeys: () => request<{ keys: ApiKeyItem[]; auth_required: boolean }>('/api/keys'),
   createApiKey: (payload: { name: string; workflow_scope: string }) =>
@@ -82,6 +123,29 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getArena: () => request<{ matches: ArenaMatch[]; leaderboard: Array<{ id: string; name: string; tier: string; elo_rating: number }> }>('/api/arena'),
+  runArenaMatch: (payload: { workflow: string; model_a_id: string; model_b_id: string; system_prompt: string; user_prompt: string }) =>
+    request<{
+      workflow: string;
+      prompt_text: string;
+      model_a_id: string;
+      model_b_id: string;
+      output_a: string;
+      output_b: string;
+      latency_a: number;
+      latency_b: number;
+    }>('/api/arena/match', { method: 'POST', body: JSON.stringify(payload) }),
+  voteArena: (payload: {
+    workflow: string;
+    prompt_text: string;
+    model_a_id: string;
+    model_b_id: string;
+    output_a: string;
+    output_b: string;
+    winner: 'a' | 'b' | 'tie' | 'both_bad';
+    save_as_dpo: boolean;
+  }) => request<{ match_id: string; elo: Record<string, number> }>('/api/arena/vote', { method: 'POST', body: JSON.stringify(payload) }),
 
   getSuites: () => request<{ suites: EvalSuite[] }>('/api/evals/suites'),
   createSuite: (payload: { name: string; workflow: string; description: string }) =>
@@ -114,6 +178,11 @@ export const api = {
   deleteDataset: (id: string) => request<{ deleted: boolean }>(`/api/datasets/${id}`, { method: 'DELETE' }),
   compileDataset: (payload: { name: string; workflow: string; exclude_eval_prompts: boolean }) =>
     request<{ dataset: DatasetItem }>('/api/datasets/compile', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  synthesizeDataset: (payload: { name: string; workflow: string; teacher_model_id: string; count: number }) =>
+    request<{ dataset: DatasetItem }>('/api/datasets/synthesize', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -173,6 +242,7 @@ export const api = {
         route_alias?: string;
         routed_model_id?: string;
         fallback_used?: boolean;
+        guardrail_flags?: Array<{ rule: string; action: string; matches: number }>;
         latency_ms: number;
         estimated_cost_usd: number;
         rented_equiv_cost_usd: number;
