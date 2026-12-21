@@ -1,0 +1,946 @@
+"""ForgeIQ HTTP API & OpenAI-compatible gateway server (zero external Python dependencies)."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import sqlite3
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from dataset_compiler import compile_dataset
+from db import (
+    BASE_MODEL_CATALOG,
+    PROVIDER_PRESETS,
+    clear_all_data,
+    get_connection,
+    init_db,
+    new_id,
+    seed_demo_data,
+    utc_now,
+)
+from eval_engine import execute_eval_suite
+from providers import run_chat_completion, test_openai_compat_endpoint
+from trainer_export import build_colab_notebook, build_lora_script, train_owned_adapter
+
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row)
+
+
+class ForgeIQApp:
+    """Thread-safe application controller shared across HTTP handler instances."""
+
+    def __init__(self, db_path: str | Path | None = None, seed: bool = True) -> None:
+        self.db_path = db_path
+        conn = get_connection(db_path)
+        init_db(conn, seed=seed)
+        conn.close()
+
+    def conn(self) -> sqlite3.Connection:
+        return get_connection(self.db_path)
+
+
+def create_handler(app: ForgeIQApp):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            if os.environ.get("FORGEIQ_QUIET") != "1":
+                super().log_message(format, *args)
+
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-ForgeIQ-Workflow")
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_text(self, status: int, content: str, content_type: str, filename: str | None = None) -> None:
+            body = content.encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", content_type)
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8") or "{}")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            try:
+                if path == "/api/health":
+                    self._send_json(200, {"ok": True, "service": "ForgeIQ - Own Your Intelligence"})
+                elif path == "/api/catalog":
+                    self._handle_catalog()
+                elif path == "/api/overview":
+                    self._handle_overview()
+                elif path == "/api/models":
+                    self._handle_list_models()
+                elif path == "/api/traces":
+                    self._handle_list_traces(query)
+                elif path == "/api/evals/suites":
+                    self._handle_list_suites()
+                elif path.startswith("/api/evals/runs/"):
+                    self._handle_get_run(path.split("/")[-1])
+                elif path == "/api/datasets":
+                    self._handle_list_datasets()
+                elif path.startswith("/api/datasets/") and path.endswith("/download"):
+                    ds_id = path.split("/")[-2]
+                    fmt = (query.get("format") or ["sft"])[0]
+                    self._handle_download_dataset(ds_id, fmt)
+                elif path.startswith("/api/datasets/"):
+                    self._handle_get_dataset(path.split("/")[-1])
+                elif path == "/api/finetune/jobs":
+                    self._handle_list_jobs()
+                else:
+                    self._serve_static_or_404(path)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+            except json.JSONDecodeError:
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return
+
+            try:
+                if path == "/v1/chat/completions":
+                    self._handle_chat_completions(body)
+                elif path == "/api/workspace/reset":
+                    self._handle_workspace_reset(body)
+                elif path == "/api/models":
+                    self._handle_create_model(body)
+                elif path.startswith("/api/models/") and path.endswith("/test"):
+                    self._handle_test_model(path.split("/")[-2])
+                elif path.startswith("/api/traces/") and path.endswith("/review"):
+                    self._handle_review_trace(path.split("/")[-2], body)
+                elif path == "/api/evals/suites":
+                    self._handle_create_suite(body)
+                elif path.startswith("/api/evals/suites/") and path.endswith("/cases"):
+                    self._handle_add_case(path.split("/")[-2], body)
+                elif path.startswith("/api/evals/suites/") and path.endswith("/run"):
+                    self._handle_run_suite(path.split("/")[-2], body)
+                elif path == "/api/datasets/compile":
+                    self._handle_compile_dataset(body)
+                elif path == "/api/finetune/export":
+                    self._handle_export_finetune(body)
+                elif path == "/api/finetune/train":
+                    self._handle_train_adapter(body)
+                elif path == "/api/finetune/carry-forward":
+                    self._handle_carry_forward(body)
+                else:
+                    self._send_json(404, {"error": f"Unknown route: {path}"})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(502, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                body = self._read_json()
+                if path.startswith("/api/models/"):
+                    self._handle_update_model(path.split("/")[-1], body)
+                else:
+                    self._send_json(404, {"error": f"Unknown route: {path}"})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            conn = app.conn()
+            try:
+                if path.startswith("/api/models/"):
+                    cur = conn.execute("DELETE FROM models WHERE id = ?", (path.split("/")[-1],))
+                elif path.startswith("/api/traces/"):
+                    cur = conn.execute("DELETE FROM traces WHERE id = ?", (path.split("/")[-1],))
+                elif path.startswith("/api/evals/suites/"):
+                    cur = conn.execute("DELETE FROM eval_suites WHERE id = ?", (path.split("/")[-1],))
+                elif path.startswith("/api/evals/cases/"):
+                    cur = conn.execute("DELETE FROM eval_cases WHERE id = ?", (path.split("/")[-1],))
+                elif path.startswith("/api/datasets/"):
+                    cur = conn.execute("DELETE FROM datasets WHERE id = ?", (path.split("/")[-1],))
+                else:
+                    self._send_json(404, {"error": f"Unknown route: {path}"})
+                    return
+                conn.commit()
+                if cur.rowcount == 0:
+                    self._send_json(404, {"error": "Record not found"})
+                else:
+                    self._send_json(200, {"deleted": True})
+            finally:
+                conn.close()
+
+        # --- Handlers ---
+
+        def _handle_catalog(self) -> None:
+            conn = app.conn()
+            try:
+                wf_rows = conn.execute(
+                    "SELECT DISTINCT workflow FROM traces UNION SELECT DISTINCT workflow FROM eval_suites"
+                ).fetchall()
+                workflows = sorted({r["workflow"] for r in wf_rows if r["workflow"]})
+                # Also build dynamic playground templates from existing traces/cases
+                case_rows = conn.execute(
+                    "SELECT ec.title, es.workflow, ec.system_prompt, ec.user_prompt FROM eval_cases ec JOIN eval_suites es ON es.id = ec.suite_id ORDER BY ec.created_at DESC LIMIT 8"
+                ).fetchall()
+                templates = [_row_to_dict(r) for r in case_rows]
+                self._send_json(
+                    200,
+                    {
+                        "base_models": BASE_MODEL_CATALOG,
+                        "provider_presets": PROVIDER_PRESETS,
+                        "workflows": workflows,
+                        "templates": templates,
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _handle_workspace_reset(self, body: dict[str, Any]) -> None:
+            mode = body.get("mode", "blank")
+            conn = app.conn()
+            try:
+                clear_all_data(conn)
+                if mode == "demo":
+                    seed_demo_data(conn)
+                self._send_json(200, {"ok": True, "mode": mode})
+            finally:
+                conn.close()
+
+        def _handle_overview(self) -> None:
+            conn = app.conn()
+            try:
+                models = [_row_to_dict(r) for r in conn.execute("SELECT * FROM models ORDER BY created_at ASC").fetchall()]
+                traces = conn.execute("SELECT status, estimated_cost_usd, rented_equiv_cost_usd, workflow FROM traces").fetchall()
+                suites_cnt = conn.execute("SELECT COUNT(*) AS c FROM eval_suites").fetchone()["c"]
+                cases_cnt = conn.execute("SELECT COUNT(*) AS c FROM eval_cases").fetchone()["c"]
+                datasets_cnt = conn.execute("SELECT COUNT(*) AS c FROM datasets").fetchone()["c"]
+                jobs_cnt = conn.execute("SELECT COUNT(*) AS c FROM training_jobs").fetchone()["c"]
+                latest_run = conn.execute("SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT 1").fetchone()
+
+                total_traces = len(traces)
+                corrected_count = sum(1 for t in traces if t["status"] == "corrected")
+                failed_count = sum(1 for t in traces if t["status"] == "failed")
+                passed_count = sum(1 for t in traces if t["status"] == "passed")
+                unreviewed_count = sum(1 for t in traces if t["status"] == "unreviewed")
+                actual_cost = sum(float(t["estimated_cost_usd"] or 0) for t in traces)
+                rented_cost = sum(float(t["rented_equiv_cost_usd"] or 0) for t in traces)
+                savings_pct = round(((rented_cost - actual_cost) / rented_cost) * 100.0, 1) if rented_cost > 0 else 0.0
+
+                wf_rows = conn.execute(
+                    "SELECT DISTINCT workflow FROM traces UNION SELECT DISTINCT workflow FROM eval_suites"
+                ).fetchall()
+                workflows = sorted({r["workflow"] for r in wf_rows if r["workflow"]})
+
+                self._send_json(
+                    200,
+                    {
+                        "metrics": {
+                            "total_traces": total_traces,
+                            "corrected_count": corrected_count,
+                            "failed_count": failed_count,
+                            "passed_count": passed_count,
+                            "unreviewed_count": unreviewed_count,
+                            "eval_suites": suites_cnt,
+                            "eval_cases": cases_cnt,
+                            "datasets_compiled": datasets_cnt,
+                            "training_jobs": jobs_cnt,
+                            "owned_models": sum(1 for m in models if m["tier"] == "owned_lora"),
+                            "actual_cost_usd": round(actual_cost, 6),
+                            "rented_equiv_cost_usd": round(rented_cost, 6),
+                            "savings_pct": savings_pct,
+                        },
+                        "workflows": workflows,
+                        "latest_eval_run": {
+                            "id": latest_run["id"],
+                            "suite_id": latest_run["suite_id"],
+                            "summary": json.loads(latest_run["summary_json"]),
+                            "created_at": latest_run["created_at"],
+                        }
+                        if latest_run
+                        else None,
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _handle_list_models(self) -> None:
+            conn = app.conn()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT m.*, ma.dataset_id AS adapter_dataset_id, ma.modelfile_text
+                    FROM models m
+                    LEFT JOIN model_adapters ma ON ma.model_id = m.id
+                    ORDER BY m.created_at ASC
+                    """
+                ).fetchall()
+                self._send_json(200, {"models": [_row_to_dict(r) for r in rows]})
+            finally:
+                conn.close()
+
+        def _handle_create_model(self, body: dict[str, Any]) -> None:
+            name = (body.get("name") or "").strip()
+            base_model = (body.get("base_model") or "").strip()
+            if not name or not base_model:
+                raise ValueError("Both 'name' and 'base_model' are required")
+            model_id = (body.get("id") or "").strip() or new_id("mdl")
+            conn = app.conn()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO models (
+                        id, name, base_model, provider_type, endpoint_url, api_key_env,
+                        tier, status, cost_per_1m_input, cost_per_1m_output, avg_latency_ms,
+                        adapter_version, parent_model_id, notes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        model_id,
+                        name,
+                        base_model,
+                        body.get("provider_type", "simulator"),
+                        body.get("endpoint_url", ""),
+                        body.get("api_key_env", ""),
+                        body.get("tier", "open_base"),
+                        body.get("status", "active"),
+                        float(body.get("cost_per_1m_input", 0.08)),
+                        float(body.get("cost_per_1m_output", 0.16)),
+                        int(body.get("avg_latency_ms", 220)),
+                        body.get("adapter_version", "v1"),
+                        body.get("parent_model_id", ""),
+                        body.get("notes", ""),
+                        utc_now(),
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                self._send_json(201, {"model": _row_to_dict(row)})
+            finally:
+                conn.close()
+
+        def _handle_update_model(self, model_id: str, body: dict[str, Any]) -> None:
+            allowed = {"name", "status", "endpoint_url", "api_key_env", "tier", "notes", "adapter_version", "cost_per_1m_input", "cost_per_1m_output"}
+            updates = {k: v for k, v in body.items() if k in allowed}
+            if not updates:
+                raise ValueError("No valid fields to update")
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            vals = list(updates.values()) + [model_id]
+            conn = app.conn()
+            try:
+                cur = conn.execute(f"UPDATE models SET {sets} WHERE id = ?", vals)
+                conn.commit()
+                if cur.rowcount == 0:
+                    self._send_json(404, {"error": "Model not found"})
+                    return
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                self._send_json(200, {"model": _row_to_dict(row)})
+            finally:
+                conn.close()
+
+        def _handle_test_model(self, model_id: str) -> None:
+            conn = app.conn()
+            try:
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                if not row:
+                    self._send_json(404, {"error": "Model not found"})
+                    return
+                model = dict(row)
+                if model["provider_type"] == "simulator":
+                    self._send_json(200, {"ok": True, "latency_ms": model["avg_latency_ms"], "mode": "simulator"})
+                    return
+                result = test_openai_compat_endpoint(model)
+                self._send_json(200, result)
+            finally:
+                conn.close()
+
+        def _handle_chat_completions(self, body: dict[str, Any]) -> None:
+            model_id = body.get("model") or ""
+            messages = body.get("messages") or []
+            if not messages:
+                raise ValueError("'messages' array is required")
+            workflow = body.get("workflow") or self.headers.get("X-ForgeIQ-Workflow") or "general"
+            temperature = float(body.get("temperature", 0.2))
+            max_tokens = int(body.get("max_tokens", 512))
+
+            conn = app.conn()
+            try:
+                if model_id:
+                    model_row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                else:
+                    model_row = conn.execute("SELECT * FROM models ORDER BY created_at ASC LIMIT 1").fetchone()
+                if not model_row:
+                    raise ValueError(f"Model '{model_id or 'default'}' not found in registry")
+                model_dict = dict(model_row)
+                res = run_chat_completion(model_dict, messages, temperature=temperature, max_tokens=max_tokens, conn=conn)
+
+                sys_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "system")
+                user_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+                trace_id = new_id("tr")
+                created_at = utc_now()
+
+                conn.execute(
+                    """
+                    INSERT INTO traces (
+                        id, workflow, model_id, system_prompt, user_prompt, assistant_output,
+                        latency_ms, prompt_tokens, completion_tokens, estimated_cost_usd,
+                        rented_equiv_cost_usd, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unreviewed', ?)
+                    """,
+                    (
+                        trace_id,
+                        workflow,
+                        model_dict["id"],
+                        sys_prompt,
+                        user_prompt,
+                        res["content"],
+                        res["latency_ms"],
+                        res["prompt_tokens"],
+                        res["completion_tokens"],
+                        res["estimated_cost_usd"],
+                        res["rented_equiv_cost_usd"],
+                        created_at,
+                    ),
+                )
+                conn.commit()
+
+                self._send_json(
+                    200,
+                    {
+                        "id": f"chatcmpl-{trace_id}",
+                        "object": "chat.completion",
+                        "model": model_dict["id"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": res["content"]},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": res["prompt_tokens"],
+                            "completion_tokens": res["completion_tokens"],
+                            "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                        },
+                        "forgeiq": {
+                            "trace_id": trace_id,
+                            "workflow": workflow,
+                            "latency_ms": res["latency_ms"],
+                            "estimated_cost_usd": res["estimated_cost_usd"],
+                            "rented_equiv_cost_usd": res["rented_equiv_cost_usd"],
+                        },
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _handle_list_traces(self, query: dict[str, list[str]]) -> None:
+            status_filter = (query.get("status") or [""])[0]
+            workflow_filter = (query.get("workflow") or [""])[0]
+            search = (query.get("q") or [""])[0].strip().lower()
+            clauses = []
+            params: list[Any] = []
+            if status_filter and status_filter != "all":
+                clauses.append("t.status = ?")
+                params.append(status_filter)
+            if workflow_filter and workflow_filter != "all":
+                clauses.append("t.workflow = ?")
+                params.append(workflow_filter)
+            if search:
+                clauses.append("(LOWER(t.user_prompt) LIKE ? OR LOWER(t.assistant_output) LIKE ? OR LOWER(t.id) LIKE ?)")
+                like = f"%{search}%"
+                params.extend([like, like, like])
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"""
+                SELECT t.*, m.name AS model_name, m.tier AS model_tier
+                FROM traces t
+                JOIN models m ON m.id = t.model_id
+                {where_sql}
+                ORDER BY t.created_at DESC
+                LIMIT 200
+            """
+            conn = app.conn()
+            try:
+                rows = conn.execute(sql, params).fetchall()
+                self._send_json(200, {"traces": [_row_to_dict(r) for r in rows]})
+            finally:
+                conn.close()
+
+        def _handle_review_trace(self, trace_id: str, body: dict[str, Any]) -> None:
+            status = body.get("status")
+            if status not in ("passed", "failed", "corrected", "unreviewed"):
+                raise ValueError("Invalid trace status")
+            failure_category = body.get("failure_category", "")
+            expert_correction = body.get("expert_correction", "")
+            expert_notes = body.get("expert_notes", "")
+            promote_suite_id = (body.get("promote_to_suite_id") or "").strip()
+
+            conn = app.conn()
+            try:
+                trace = conn.execute("SELECT * FROM traces WHERE id = ?", (trace_id,)).fetchone()
+                if not trace:
+                    self._send_json(404, {"error": "Trace not found"})
+                    return
+
+                promoted_case_id = trace["promoted_to_eval_id"] or ""
+                if promote_suite_id and not promoted_case_id:
+                    suite = conn.execute("SELECT * FROM eval_suites WHERE id = ?", (promote_suite_id,)).fetchone()
+                    if not suite:
+                        raise ValueError(f"Suite '{promote_suite_id}' not found")
+                    promoted_case_id = new_id("case")
+                    expected = expert_correction.strip() or trace["assistant_output"].strip()
+                    assertions: list[dict[str, Any]] = body.get("assertions") or []
+                    if not assertions:
+                        try:
+                            parsed = json.loads(expected)
+                            assertions.append({"type": "json_valid", "strict": True})
+                            if isinstance(parsed, dict) and parsed:
+                                assertions.append({"type": "json_keys", "keys": list(parsed.keys())[:5]})
+                                first_key = next(iter(parsed.keys()))
+                                if isinstance(parsed[first_key], (str, bool, int, float)):
+                                    assertions.append({"type": "exact_field", "key": first_key, "value": parsed[first_key]})
+                        except json.JSONDecodeError:
+                            snippet = expected[:40].strip()
+                            if snippet:
+                                assertions.append({"type": "must_contain", "text": snippet})
+
+                    conn.execute(
+                        """
+                        INSERT INTO eval_cases (
+                            id, suite_id, title, system_prompt, user_prompt,
+                            reference_output, assertions_json, source_trace_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            promoted_case_id,
+                            promote_suite_id,
+                            body.get("eval_title") or f"Captured failure from {trace['workflow']} ({trace_id})",
+                            trace["system_prompt"],
+                            trace["user_prompt"],
+                            expected,
+                            json.dumps(assertions),
+                            trace_id,
+                            utc_now(),
+                        ),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE traces
+                    SET status = ?, failure_category = ?, expert_correction = ?,
+                        expert_notes = ?, promoted_to_eval_id = ?
+                    WHERE id = ?
+                    """,
+                    (status, failure_category, expert_correction, expert_notes, promoted_case_id, trace_id),
+                )
+                conn.commit()
+                updated = conn.execute(
+                    "SELECT t.*, m.name AS model_name, m.tier AS model_tier FROM traces t JOIN models m ON m.id = t.model_id WHERE t.id = ?",
+                    (trace_id,),
+                ).fetchone()
+                self._send_json(200, {"trace": _row_to_dict(updated), "promoted_case_id": promoted_case_id})
+            finally:
+                conn.close()
+
+        def _handle_list_suites(self) -> None:
+            conn = app.conn()
+            try:
+                suites = [_row_to_dict(r) for r in conn.execute("SELECT * FROM eval_suites ORDER BY created_at DESC").fetchall()]
+                for s in suites:
+                    cases = conn.execute("SELECT * FROM eval_cases WHERE suite_id = ? ORDER BY created_at ASC", (s["id"],)).fetchall()
+                    s["cases"] = [
+                        {**_row_to_dict(c), "assertions": json.loads(c["assertions_json"] or "[]")}
+                        for c in cases
+                    ]
+                    runs = conn.execute("SELECT * FROM eval_runs WHERE suite_id = ? ORDER BY created_at DESC LIMIT 8", (s["id"],)).fetchall()
+                    s["recent_runs"] = [
+                        {"id": r["id"], "summary": json.loads(r["summary_json"]), "created_at": r["created_at"]}
+                        for r in runs
+                    ]
+                self._send_json(200, {"suites": suites})
+            finally:
+                conn.close()
+
+        def _handle_create_suite(self, body: dict[str, Any]) -> None:
+            name = (body.get("name") or "").strip()
+            workflow = (body.get("workflow") or "general").strip()
+            if not name:
+                raise ValueError("Suite 'name' is required")
+            suite_id = new_id("suite")
+            conn = app.conn()
+            try:
+                conn.execute(
+                    "INSERT INTO eval_suites (id, name, workflow, description, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (suite_id, name, workflow, body.get("description", ""), utc_now()),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM eval_suites WHERE id = ?", (suite_id,)).fetchone()
+                self._send_json(201, {"suite": {**_row_to_dict(row), "cases": [], "recent_runs": []}})
+            finally:
+                conn.close()
+
+        def _handle_add_case(self, suite_id: str, body: dict[str, Any]) -> None:
+            title = (body.get("title") or "").strip()
+            user_prompt = (body.get("user_prompt") or "").strip()
+            if not title or not user_prompt:
+                raise ValueError("'title' and 'user_prompt' are required")
+            case_id = new_id("case")
+            assertions = body.get("assertions") or []
+            conn = app.conn()
+            try:
+                suite = conn.execute("SELECT id FROM eval_suites WHERE id = ?", (suite_id,)).fetchone()
+                if not suite:
+                    self._send_json(404, {"error": "Eval suite not found"})
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO eval_cases (
+                        id, suite_id, title, system_prompt, user_prompt,
+                        reference_output, assertions_json, source_trace_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        case_id,
+                        suite_id,
+                        title,
+                        body.get("system_prompt", ""),
+                        user_prompt,
+                        body.get("reference_output", ""),
+                        json.dumps(assertions),
+                        body.get("source_trace_id", ""),
+                        utc_now(),
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM eval_cases WHERE id = ?", (case_id,)).fetchone()
+                self._send_json(201, {"case": {**_row_to_dict(row), "assertions": assertions}})
+            finally:
+                conn.close()
+
+        def _handle_run_suite(self, suite_id: str, body: dict[str, Any]) -> None:
+            model_ids = body.get("model_ids") or []
+            conn = app.conn()
+            try:
+                if not model_ids:
+                    model_ids = [r["id"] for r in conn.execute("SELECT id FROM models WHERE status IN ('active', 'candidate')").fetchall()]
+                run_payload = execute_eval_suite(conn, suite_id, model_ids)
+                self._send_json(200, run_payload)
+            finally:
+                conn.close()
+
+        def _handle_get_run(self, run_id: str) -> None:
+            conn = app.conn()
+            try:
+                run = conn.execute("SELECT * FROM eval_runs WHERE id = ?", (run_id,)).fetchone()
+                if not run:
+                    self._send_json(404, {"error": "Eval run not found"})
+                    return
+                rows = conn.execute(
+                    """
+                    SELECT er.*, ec.title AS case_title, ec.user_prompt, m.name AS model_name
+                    FROM eval_results er
+                    JOIN eval_cases ec ON ec.id = er.case_id
+                    JOIN models m ON m.id = er.model_id
+                    WHERE er.run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchall()
+                results = [
+                    {**_row_to_dict(r), "assertion_details": json.loads(r["assertion_details_json"] or "[]")}
+                    for r in rows
+                ]
+                self._send_json(
+                    200,
+                    {
+                        "id": run["id"],
+                        "suite_id": run["suite_id"],
+                        "summary": json.loads(run["summary_json"]),
+                        "created_at": run["created_at"],
+                        "results": results,
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _handle_list_datasets(self) -> None:
+            conn = app.conn()
+            try:
+                rows = conn.execute(
+                    "SELECT id, name, workflow, sft_count, dpo_count, eval_holdout_count, created_at, sft_jsonl, dpo_jsonl FROM datasets ORDER BY created_at DESC"
+                ).fetchall()
+                items = []
+                for r in rows:
+                    d = _row_to_dict(r)
+                    d["sft_preview"] = [json.loads(line) for line in d["sft_jsonl"].splitlines()[:5] if line.strip()]
+                    d["dpo_preview"] = [json.loads(line) for line in d["dpo_jsonl"].splitlines()[:5] if line.strip()]
+                    del d["sft_jsonl"]
+                    del d["dpo_jsonl"]
+                    items.append(d)
+                self._send_json(200, {"datasets": items})
+            finally:
+                conn.close()
+
+        def _handle_get_dataset(self, ds_id: str) -> None:
+            conn = app.conn()
+            try:
+                row = conn.execute("SELECT * FROM datasets WHERE id = ?", (ds_id,)).fetchone()
+                if not row:
+                    self._send_json(404, {"error": "Dataset not found"})
+                    return
+                d = _row_to_dict(row)
+                d["sft_records"] = [json.loads(line) for line in d["sft_jsonl"].splitlines()[:50] if line.strip()]
+                d["dpo_records"] = [json.loads(line) for line in d["dpo_jsonl"].splitlines()[:50] if line.strip()]
+                del d["sft_jsonl"]
+                del d["dpo_jsonl"]
+                self._send_json(200, {"dataset": d})
+            finally:
+                conn.close()
+
+        def _handle_compile_dataset(self, body: dict[str, Any]) -> None:
+            name = (body.get("name") or "").strip() or f"Dataset {utc_now()[:10]}"
+            workflow = (body.get("workflow") or "all").strip()
+            exclude_eval = bool(body.get("exclude_eval_prompts", True))
+            conn = app.conn()
+            try:
+                result = compile_dataset(conn, name=name, workflow=workflow, exclude_eval_prompts=exclude_eval)
+                self._send_json(201, {"dataset": result})
+            finally:
+                conn.close()
+
+        def _handle_download_dataset(self, ds_id: str, fmt: str) -> None:
+            conn = app.conn()
+            try:
+                row = conn.execute("SELECT * FROM datasets WHERE id = ?", (ds_id,)).fetchone()
+                if not row:
+                    self._send_json(404, {"error": "Dataset not found"})
+                    return
+                content = row["dpo_jsonl"] if fmt == "dpo" else row["sft_jsonl"]
+                filename = f"{row['id']}_{fmt}.jsonl"
+                self._send_text(200, content + ("\n" if content else ""), "application/x-ndjson; charset=utf-8", filename=filename)
+            finally:
+                conn.close()
+
+        def _handle_list_jobs(self) -> None:
+            conn = app.conn()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT tj.*, m.name AS model_name, d.name AS dataset_name
+                    FROM training_jobs tj
+                    JOIN models m ON m.id = tj.model_id
+                    LEFT JOIN datasets d ON d.id = tj.dataset_id
+                    ORDER BY tj.created_at DESC
+                    """
+                ).fetchall()
+                self._send_json(200, {"jobs": [_row_to_dict(r) for r in rows]})
+            finally:
+                conn.close()
+
+        def _handle_export_finetune(self, body: dict[str, Any]) -> None:
+            base_model = (body.get("base_model") or "Qwen/Qwen2.5-3B-Instruct").strip()
+            dataset_id = (body.get("dataset_id") or "").strip()
+            lora_rank = int(body.get("lora_rank", 16))
+            epochs = int(body.get("epochs", 3))
+
+            conn = app.conn()
+            try:
+                sft_jsonl = ""
+                dataset_name = "custom-workflow-dataset"
+                if dataset_id:
+                    ds = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+                    if ds:
+                        sft_jsonl = ds["sft_jsonl"]
+                        dataset_name = ds["name"]
+                script = build_lora_script(base_model, dataset_name, lora_rank=lora_rank, epochs=epochs)
+                notebook = build_colab_notebook(base_model, dataset_name, sft_jsonl, lora_rank=lora_rank, epochs=epochs)
+                self._send_json(
+                    200,
+                    {
+                        "base_model": base_model,
+                        "dataset_name": dataset_name,
+                        "train_script": script,
+                        "notebook_json": json.dumps(notebook, indent=2),
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _handle_train_adapter(self, body: dict[str, Any]) -> None:
+            name = (body.get("name") or "").strip()
+            base_model = (body.get("base_model") or "").strip()
+            dataset_id = (body.get("dataset_id") or "").strip()
+            if not name or not base_model or not dataset_id:
+                raise ValueError("'name', 'base_model', and 'dataset_id' are required")
+
+            conn = app.conn()
+            try:
+                result = train_owned_adapter(
+                    conn=conn,
+                    name=name,
+                    base_model=base_model,
+                    dataset_id=dataset_id,
+                    parent_model_id=(body.get("parent_model_id") or "").strip(),
+                    lora_rank=int(body.get("lora_rank", 16)),
+                    epochs=int(body.get("epochs", 3)),
+                    provider_type=body.get("provider_type", "simulator"),
+                    endpoint_url=body.get("endpoint_url", ""),
+                    api_key_env=body.get("api_key_env", ""),
+                )
+                suite_id = (body.get("suite_id") or "").strip()
+                eval_run = None
+                if suite_id:
+                    compare_ids = [result["model"]["id"]]
+                    if body.get("parent_model_id"):
+                        compare_ids.insert(0, body["parent_model_id"])
+                    eval_run = execute_eval_suite(conn, suite_id, compare_ids)
+                self._send_json(201, {**result, "eval_run": eval_run})
+            finally:
+                conn.close()
+
+        def _handle_carry_forward(self, body: dict[str, Any]) -> None:
+            new_name = (body.get("name") or "").strip()
+            new_base_model = (body.get("base_model") or "").strip()
+            parent_model_id = (body.get("parent_model_id") or "").strip()
+            suite_id = (body.get("suite_id") or "").strip()
+            if not new_name or not new_base_model:
+                raise ValueError("'name' and 'base_model' are required")
+
+            model_id = new_id("mdl")
+            now = utc_now()
+            conn = app.conn()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO models (
+                        id, name, base_model, provider_type, endpoint_url, api_key_env,
+                        tier, status, cost_per_1m_input, cost_per_1m_output, avg_latency_ms,
+                        adapter_version, parent_model_id, notes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'owned_lora', 'candidate', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        model_id,
+                        new_name,
+                        new_base_model,
+                        body.get("provider_type", "simulator"),
+                        body.get("endpoint_url", ""),
+                        body.get("api_key_env", ""),
+                        float(body.get("cost_per_1m_input", 0.06)),
+                        float(body.get("cost_per_1m_output", 0.12)),
+                        int(body.get("avg_latency_ms", 190)),
+                        body.get("adapter_version", "carried-v1"),
+                        parent_model_id,
+                        body.get("notes", f"Intelligence carried forward onto {new_base_model}"),
+                        now,
+                    ),
+                )
+                # Copy parent adapter knowledge if present so carried model retains learned behaviors
+                if parent_model_id:
+                    parent_adapter = conn.execute(
+                        "SELECT * FROM model_adapters WHERE model_id = ?",
+                        (parent_model_id,),
+                    ).fetchone()
+                    if parent_adapter:
+                        conn.execute(
+                            """
+                            INSERT INTO model_adapters (
+                                model_id, dataset_id, learned_examples_json, learned_rules_json, modelfile_text, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                model_id,
+                                parent_adapter["dataset_id"],
+                                parent_adapter["learned_examples_json"],
+                                parent_adapter["learned_rules_json"],
+                                parent_adapter["modelfile_text"],
+                                now,
+                            ),
+                        )
+                conn.commit()
+                model_row = _row_to_dict(conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone())
+                eval_run = None
+                if suite_id:
+                    compare_ids = [model_id]
+                    if parent_model_id:
+                        compare_ids.insert(0, parent_model_id)
+                    eval_run = execute_eval_suite(conn, suite_id, compare_ids)
+                self._send_json(201, {"model": model_row, "eval_run": eval_run})
+            finally:
+                conn.close()
+
+        def _serve_static_or_404(self, path: str) -> None:
+            if not FRONTEND_DIST.exists():
+                self._send_json(
+                    404,
+                    {"error": "Frontend build not found yet. Run the Vite frontend or build frontend/dist."},
+                )
+                return
+            rel = path.lstrip("/") or "index.html"
+            candidate = (FRONTEND_DIST / rel).resolve()
+            if not str(candidate).startswith(str(FRONTEND_DIST.resolve())) or not candidate.is_file():
+                candidate = FRONTEND_DIST / "index.html"
+            if not candidate.is_file():
+                self._send_json(404, {"error": "Not found"})
+                return
+            ctype, _ = mimetypes.guess_type(str(candidate))
+            data = candidate.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    return Handler
+
+
+def run_server(host: str = "127.0.0.1", port: int = 8000, db_path: str | Path | None = None) -> None:
+    app = ForgeIQApp(db_path=db_path, seed=True)
+    server = ThreadingHTTPServer((host, port), create_handler(app))
+    print(f"ForgeIQ server listening on http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    host = os.environ.get("FORGEIQ_HOST", "127.0.0.1")
+    port = int(os.environ.get("FORGEIQ_PORT", "8000"))
+    run_server(host=host, port=port)
