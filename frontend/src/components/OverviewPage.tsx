@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import {
   ArrowRight,
   Check,
+  CheckCircle2,
+  Circle,
   Copy,
   FileWarning,
   RotateCcw,
@@ -9,21 +11,37 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { DeepAnalytics, ModelItem, OverviewResponse, TrainingJob } from '../types';
+import type { DeepAnalytics, EvalSuite, ModelItem, OverviewResponse, TrainingJob } from '../types';
+import { IntelligenceBrain } from './IntelligenceBrain';
+import { LiveDemoRunner } from './LiveDemoRunner';
 
 interface Props {
   overview: OverviewResponse | null;
   analytics: DeepAnalytics | null;
   models: ModelItem[];
+  suites: EvalSuite[];
   jobs: TrainingJob[];
   onNavigate: (tab: 'deployments' | 'prompts' | 'traces' | 'evals' | 'datasets') => void;
   onResetWorkspace: (mode: 'blank' | 'demo') => Promise<void>;
+  onRefresh: () => Promise<void>;
+  notify: (msg: string) => void;
 }
 
-export function OverviewPage({ overview, analytics, models, jobs, onNavigate, onResetWorkspace }: Props) {
+export function OverviewPage({
+  overview,
+  analytics,
+  models,
+  suites,
+  jobs,
+  onNavigate,
+  onResetWorkspace,
+  onRefresh,
+  notify,
+}: Props) {
   const m = overview?.metrics;
   const summaryEntries = Object.entries(overview?.latest_eval_run?.summary || {});
 
+  const [brainPulse, setBrainPulse] = useState<'idle' | 'learning' | 'guardrail' | 'carry'>('idle');
   const [monthlyCalls, setMonthlyCalls] = useState(500_000);
   const [selectedSdkModel, setSelectedSdkModel] = useState('');
   const [selectedSdkWorkflow, setSelectedSdkWorkflow] = useState('');
@@ -81,14 +99,45 @@ response = client.chat.completions.create(
 
   const lat = analytics?.latency_percentiles;
 
+  const quickSteps = [
+    {
+      num: 'Step 1',
+      title: 'Send or Import Traffic',
+      desc: 'Route prompts via Playground or import JSONL logs',
+      done: (m?.total_traces ?? 0) > 0,
+      tab: 'prompts' as const,
+    },
+    {
+      num: 'Step 2',
+      title: 'Fix Mistakes & Evals',
+      desc: 'Correct wrong answers and lock in Eval assertions',
+      done: (m?.corrected_count ?? 0) > 0 && (m?.eval_cases ?? 0) > 0,
+      tab: 'traces' as const,
+    },
+    {
+      num: 'Step 3',
+      title: 'Train Your Brain',
+      desc: 'Compile SFT/DPO data and train an owned model',
+      done: (m?.datasets_compiled ?? 0) > 0 || (m?.owned_models ?? 0) > 0,
+      tab: 'datasets' as const,
+    },
+    {
+      num: 'Step 4',
+      title: 'Ship to Production',
+      desc: 'Promote behind Eval Gate + PII Guardrail shield',
+      done: (m?.deployments_count ?? 0) > 0,
+      tab: 'deployments' as const,
+    },
+  ];
+
   return (
     <div>
       <div className="page-header">
         <div>
-          <div className="page-eyebrow">YC Winter 2027 RFS #1 • Enterprise Control Plane</div>
-          <h1 className="page-title">Own Your Intelligence</h1>
+          <div className="page-eyebrow">YC Winter 2027 RFS #1 • Own Your Intelligence</div>
+          <h1 className="page-title">Your Living Company AI Brain</h1>
           <p className="page-desc">
-            Unified gateway routing, PII guardrails, failure clustering, blind Elo arena, synthetic distillation, and eval-gated model ownership.
+            Stop renting generic intelligence. Capture daily workflow fixes, watch your private model brain improve, and carry it onto every new open-weight model.
           </p>
         </div>
         <div className="row-wrap">
@@ -99,8 +148,57 @@ response = client.chat.completions.create(
             <RotateCcw size={13} /> Sample Data
           </button>
           <button className="btn btn-primary" onClick={() => onNavigate('prompts')}>
-            <Sparkles size={14} /> Open Proxy Lab
+            <Sparkles size={14} /> Try Playground
           </button>
+        </div>
+      </div>
+
+      {/* Easy-to-Use 4-Step Guided Ownership Bar */}
+      <div className="step-checklist">
+        {quickSteps.map((st) => (
+          <button
+            key={st.num}
+            type="button"
+            className={`step-pill ${st.done ? 'done' : ''}`}
+            onClick={() => onNavigate(st.tab)}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+              <span className="mono" style={{ fontSize: 11, fontWeight: 700, color: st.done ? 'var(--green)' : 'var(--yc-orange)' }}>
+                {st.num}
+              </span>
+              {st.done ? <CheckCircle2 size={15} color="#15803d" /> : <Circle size={15} color="#cfcbb8" />}
+            </div>
+            <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 2 }}>{st.title}</div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{st.desc}</div>
+          </button>
+        ))}
+      </div>
+
+      {/* Hero Brain Animation + Interactive 1-Click Live Demos */}
+      <div className="brain-stage">
+        <div className="brain-grid">
+          <IntelligenceBrain
+            overview={overview}
+            analytics={analytics}
+            activePulse={brainPulse}
+            onNavigate={onNavigate}
+          />
+          <div>
+            <div className="page-eyebrow" style={{ marginBottom: 6 }}>Interactive Live Demos</div>
+            <h2 style={{ margin: '0 0 8px', fontSize: 20, fontWeight: 700, letterSpacing: '-0.02em' }}>
+              See It Work in One Click
+            </h2>
+            <p style={{ margin: '0 0 14px', fontSize: 13.5, color: 'var(--text-muted)' }}>
+              Trigger real API flows below and watch the neural brain capture, shield, learn, and upgrade live.
+            </p>
+            <LiveDemoRunner
+              models={models}
+              suites={suites}
+              onPulseChange={setBrainPulse}
+              onRefresh={onRefresh}
+              notify={notify}
+            />
+          </div>
         </div>
       </div>
 
@@ -155,7 +253,7 @@ response = client.chat.completions.create(
             <div className="empty-state">
               <FileWarning size={24} color="#71717a" />
               <h3>No Benchmark Runs Yet</h3>
-              <p>Create an Eval Suite and run models side-by-side to compare base vs. owned checkpoints.</p>
+              <p>Click "Run Live Demo" above or run an Eval Suite to compare base vs. owned checkpoints.</p>
               <button className="btn btn-primary btn-sm" onClick={() => onNavigate('evals')}>
                 Open Eval Matrix
               </button>
@@ -239,7 +337,6 @@ response = client.chat.completions.create(
         </div>
       </div>
 
-      {/* Deep Observability Grid: Workflow Cost Attribution + Failure Clusters */}
       <div className="grid-2" style={{ marginBottom: 20 }}>
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
           <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15 }}>
@@ -322,7 +419,6 @@ response = client.chat.completions.create(
         </div>
       </div>
 
-      {/* Elo Leaderboard + Audit Trail */}
       <div className="grid-2" style={{ marginBottom: 20 }}>
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
           <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
