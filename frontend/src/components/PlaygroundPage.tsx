@@ -33,12 +33,10 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
   const [resA, setResA] = useState<PlaygroundResult | null>(null);
   const [resB, setResB] = useState<PlaygroundResult | null>(null);
 
-  // Quick inline correction state right inside Playground!
   const [fixingTrace, setFixingTrace] = useState<PlaygroundResult | null>(null);
   const [fixCorrection, setFixCorrection] = useState('');
   const [fixSuiteId, setFixSuiteId] = useState('');
 
-  // Model registration state
   const [presetId, setPresetId] = useState('ollama');
   const [newName, setNewName] = useState('');
   const [newBase, setNewBase] = useState('');
@@ -46,7 +44,6 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
   const [newApiKeyEnv, setNewApiKeyEnv] = useState('');
   const [newTier, setNewTier] = useState<'open_base' | 'owned_lora' | 'rented_frontier'>('open_base');
 
-  // Initialize Model A / Model B dynamically from DB models
   useEffect(() => {
     if (models.length === 0) return;
     if (!modelA || !models.some((m) => m.id === modelA)) {
@@ -176,7 +173,7 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
         </div>
       </div>
 
-      <div className="card" style={{ marginBottom: 18 }}>
+      <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-title">
           <span>Side-by-Side Gateway Test</span>
           {templates.length > 0 && (
@@ -247,12 +244,12 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
         </button>
 
         {(resA || resB) && (
-          <div className="grid-2" style={{ marginTop: 16 }}>
+          <div className="grid-2" style={{ marginTop: 18 }}>
             {[resA, resB].filter((x): x is PlaygroundResult => Boolean(x)).map((item, idx) => (
               <div key={item.traceId} className="card-subtle">
                 <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
                   <strong>{models.find((m) => m.id === item.modelId)?.name || `Model ${idx + 1}`}</strong>
-                  <span className="mono" style={{ fontSize: 11.5, color: '#34d399' }}>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--green)' }}>
                     {item.latency}ms • ${item.cost.toFixed(6)}
                   </span>
                 </div>
@@ -266,7 +263,7 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
                       className="btn btn-sm"
                       onClick={() => api.reviewTrace(item.traceId, { status: 'passed' }).then(() => { onRefresh(); notify('Marked golden pass'); })}
                     >
-                      <CheckCircle2 size={12} color="#34d399" /> Mark Passed
+                      <CheckCircle2 size={12} color="#15803d" /> Mark Passed
                     </button>
                     <button
                       className="btn btn-sm"
@@ -276,7 +273,7 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
                         setFixSuiteId(suites[0]?.id || '');
                       }}
                     >
-                      <Flag size={12} color="#fbbf24" /> Flag &amp; Fix
+                      <Flag size={12} color="#b45309" /> Flag &amp; Fix
                     </button>
                   </div>
                 </div>
@@ -286,7 +283,7 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
         )}
 
         {fixingTrace && (
-          <div className="card-subtle" style={{ marginTop: 14, borderColor: 'rgba(99, 102, 241, 0.45)' }}>
+          <div className="card-subtle" style={{ marginTop: 14, borderColor: 'var(--yc-orange)' }}>
             <div className="card-title">Write Expert Correction for {fixingTrace.traceId}</div>
             <div className="field">
               <label>Expected Target Output</label>
@@ -312,12 +309,12 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
       </div>
 
       <div className="split-layout">
-        <div className="card">
-          <div className="card-title">
-            <span className="row"><Server size={16} color="#22d3ee" /> Model Registry ({models.length})</span>
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Server size={16} color="#fb651e" /> Model Registry ({models.length})
           </div>
           {models.length === 0 ? (
-            <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>No models registered yet. Add one on the right.</p>
+            <p style={{ padding: 18, margin: 0, color: 'var(--text-muted)', fontSize: 13 }}>No models registered yet. Add one on the right.</p>
           ) : (
             <div className="table-wrap">
               <table>
@@ -339,7 +336,7 @@ export function PlaygroundPage({ models, suites, catalog, onRefresh, notify }: P
                       <td className="mono" style={{ fontSize: 11.5 }}>
                         {m.provider_type === 'openai_compat' ? m.endpoint_url : 'adapter-simulator'}
                       </td>
-                      <td><span className="badge badge-purple">{m.tier}</span></td>
+                      <td><span className="badge badge-orange">{m.tier}</span></td>
                       <td>
                         <div className="row" style={{ gap: 6 }}>
                           {m.provider_type === 'openai_compat' && (
