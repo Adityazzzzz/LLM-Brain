@@ -33,9 +33,9 @@ export function JsonView({ value, label, maxHeight = 220 }: Props) {
     <div>
       {(label || isJson) && (
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-          <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-muted)' }}>
+          <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)' }}>
             {label}
-            {isJson && <span className="badge badge-cyan" style={{ marginLeft: 8 }}>JSON</span>}
+            {isJson && <span className="badge badge-neutral" style={{ marginLeft: 8 }}>JSON</span>}
           </span>
           <div className="row" style={{ gap: 6 }}>
             {isJson && (
@@ -44,7 +44,7 @@ export function JsonView({ value, label, maxHeight = 220 }: Props) {
               </button>
             )}
             <button type="button" className="btn btn-sm" onClick={handleCopy}>
-              {copied ? <Check size={12} color="#34d399" /> : <Copy size={12} />}
+              {copied ? <Check size={12} color="#15803d" /> : <Copy size={12} />}
               {copied ? 'Copied' : 'Copy'}
             </button>
           </div>
