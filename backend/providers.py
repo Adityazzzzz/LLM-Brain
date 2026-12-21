@@ -1,4 +1,4 @@
-"""Model inference routing for adapter-aware simulator and OpenAI-compatible endpoints (Ollama, vLLM, Groq, OpenAI)."""
+"""Model inference routing, streaming SSE support, and Ollama deployment helpers."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
 
 
 def estimate_tokens(text: str) -> int:
@@ -25,11 +25,6 @@ def _match_learned_adapter(
     model_row: dict[str, Any],
     user_prompt: str,
 ) -> str | None:
-    """
-    Look up trained adapter examples stored for this owned model (or its parent lineage)
-    so newly fine-tuned or carried-forward checkpoints dynamically apply learned expert corrections
-    on any custom workflow—zero hardcoding required.
-    """
     if conn is None or model_row.get("tier") != "owned_lora":
         return None
 
@@ -86,11 +81,6 @@ def _simulate_response(
     messages: list[dict[str, str]],
     conn: sqlite3.Connection | None = None,
 ) -> str:
-    """
-    Adapter-aware simulator:
-    1. For `owned_lora` models, first checks learned examples from `model_adapters` (populated when you train on SFT/DPO datasets).
-    2. Applies domain policy & strict schema behavior for `owned_lora` / `rented_frontier` vs raw `open_base` gaps.
-    """
     sys_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "system")
     sys_lower = sys_prompt.lower()
     user_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
@@ -102,7 +92,6 @@ def _simulate_response(
     if learned_match is not None:
         return learned_match
 
-    # Refund triage domain
     if "refund" in user_lower or "warranty" in user_lower or "triage" in sys_lower:
         amounts = [float(x.replace(",", "")) for x in re.findall(r"\$([0-9,]+(?:\.[0-9]+)?)", user_prompt)]
         max_amount = max(amounts) if amounts else 0.0
@@ -153,7 +142,6 @@ def _simulate_response(
             }
         )
 
-    # Invoice extraction domain
     if "invoice" in user_lower or "vendor" in sys_lower:
         inv_match = re.search(r"(INV-[A-Za-z0-9-]+)", user_prompt, re.IGNORECASE)
         inv_num = inv_match.group(1).upper() if inv_match else "INV-000"
@@ -176,7 +164,6 @@ def _simulate_response(
             return f"```json\n{json.dumps(payload)}\n```"
         return json.dumps(payload)
 
-    # Custom user-created workflows requesting JSON keys
     if "json" in sys_lower:
         keys_match = re.search(r"keys:\s*([a-z0-9_,\s]+)", sys_lower)
         if keys_match:
@@ -191,22 +178,24 @@ def _simulate_response(
     return f"[{model_row['name']}] Verified response: {user_prompt[:160]}"
 
 
-def test_openai_compat_endpoint(model_row: dict[str, Any]) -> dict[str, Any]:
-    """Ping a registered OpenAI-compatible endpoint (/models or minimal completion) to verify connectivity."""
-    url_base = (model_row.get("endpoint_url") or "").strip().rstrip("/")
-    if not url_base:
-        raise ValueError("Model does not have an endpoint_url configured")
-
+def _build_auth_headers(model_row: dict[str, Any]) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     api_key_env = (model_row.get("api_key_env") or "").strip()
     if api_key_env:
         token = os.environ.get(api_key_env, api_key_env if api_key_env.startswith("sk-") else "")
         if token:
             headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def test_openai_compat_endpoint(model_row: dict[str, Any]) -> dict[str, Any]:
+    url_base = (model_row.get("endpoint_url") or "").strip().rstrip("/")
+    if not url_base:
+        raise ValueError("Model does not have an endpoint_url configured")
 
     models_url = f"{url_base}/models"
     started = time.perf_counter()
-    req = urllib.request.Request(models_url, headers=headers, method="GET")
+    req = urllib.request.Request(models_url, headers=_build_auth_headers(model_row), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
             raw = resp.read().decode("utf-8")
@@ -214,6 +203,21 @@ def test_openai_compat_endpoint(model_row: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True, "latency_ms": latency_ms, "endpoint": models_url, "preview": raw[:240]}
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not reach {models_url}: {exc}") from exc
+
+
+def deploy_ollama_modelfile(ollama_base_url: str, model_name: str, modelfile_text: str) -> dict[str, Any]:
+    """Push a compiled Modelfile to a running local Ollama daemon (`POST /api/create`)."""
+    root = ollama_base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    url = f"{root}/api/create"
+    payload = json.dumps({"name": model_name, "modelfile": modelfile_text, "stream": False}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return {"ok": True, "status": resp.status, "ollama_model": model_name, "detail": resp.read().decode("utf-8")[:200]}
+    except urllib.error.URLError as exc:
+        return {"ok": False, "error": f"Ollama daemon unreachable at {url}: {exc}"}
 
 
 def run_chat_completion(
@@ -231,13 +235,6 @@ def run_chat_completion(
     if provider == "openai_compat" and model_row.get("endpoint_url"):
         base_url = model_row["endpoint_url"].rstrip("/")
         url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        api_key_env = (model_row.get("api_key_env") or "").strip()
-        if api_key_env:
-            token = os.environ.get(api_key_env, api_key_env if api_key_env.startswith("sk-") else "")
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-
         body = json.dumps(
             {
                 "model": model_row["base_model"],
@@ -247,7 +244,7 @@ def run_chat_completion(
             }
         ).encode("utf-8")
 
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        req = urllib.request.Request(url, data=body, headers=_build_auth_headers(model_row), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -279,3 +276,25 @@ def run_chat_completion(
         "estimated_cost_usd": estimated_cost,
         "rented_equiv_cost_usd": rented_equiv,
     }
+
+
+def iter_sse_chunks(completion_id: str, model_id: str, content: str) -> Iterator[bytes]:
+    """Emit OpenAI-compatible SSE delta chunks for `stream=True` clients."""
+    words = content.split(" ")
+    for idx, word in enumerate(words):
+        piece = word if idx == 0 else f" {word}"
+        chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+        }
+        yield f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+    end_chunk = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "model": model_id,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    }
+    yield f"data: {json.dumps(end_chunk)}\n\n".encode("utf-8")
+    yield b"data: [DONE]\n\n"
