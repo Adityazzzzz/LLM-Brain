@@ -146,9 +146,12 @@ export default function App() {
             overview={overview}
             analytics={analytics}
             models={models}
+            suites={suites}
             jobs={jobs}
             onNavigate={setTab}
             onResetWorkspace={handleResetWorkspace}
+            onRefresh={refreshAll}
+            notify={notify}
           />
         )}
         {tab === 'deployments' && (
