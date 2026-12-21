@@ -1,10 +1,11 @@
-"""ForgeIQ HTTP API & OpenAI-compatible gateway server (zero external Python dependencies)."""
+"""ForgeIQ HTTP API & OpenAI-compatible production gateway server."""
 
 from __future__ import annotations
 
 import json
 import mimetypes
 import os
+import random
 import sqlite3
 import urllib.parse
 from http import HTTPStatus
@@ -17,14 +18,21 @@ from db import (
     BASE_MODEL_CATALOG,
     PROVIDER_PRESETS,
     clear_all_data,
+    generate_api_key,
     get_connection,
+    hash_api_key,
     init_db,
     new_id,
     seed_demo_data,
     utc_now,
 )
 from eval_engine import execute_eval_suite
-from providers import run_chat_completion, test_openai_compat_endpoint
+from providers import (
+    deploy_ollama_modelfile,
+    iter_sse_chunks,
+    run_chat_completion,
+    test_openai_compat_endpoint,
+)
 from trainer_export import build_colab_notebook, build_lora_script, train_owned_adapter
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
@@ -35,8 +43,6 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 class ForgeIQApp:
-    """Thread-safe application controller shared across HTTP handler instances."""
-
     def __init__(self, db_path: str | Path | None = None, seed: bool = True) -> None:
         self.db_path = db_path
         conn = get_connection(db_path)
@@ -98,13 +104,24 @@ def create_handler(app: ForgeIQApp):
 
             try:
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "service": "ForgeIQ - Own Your Intelligence"})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "service": "ForgeIQ - Own Your Intelligence",
+                            "auth_required": os.environ.get("FORGEIQ_REQUIRE_AUTH", "0") == "1",
+                        },
+                    )
                 elif path == "/api/catalog":
                     self._handle_catalog()
                 elif path == "/api/overview":
                     self._handle_overview()
                 elif path == "/api/models":
                     self._handle_list_models()
+                elif path == "/api/deployments":
+                    self._handle_list_deployments()
+                elif path == "/api/keys":
+                    self._handle_list_keys()
                 elif path == "/api/traces":
                     self._handle_list_traces(query)
                 elif path == "/api/evals/suites":
@@ -144,6 +161,15 @@ def create_handler(app: ForgeIQApp):
                     self._handle_create_model(body)
                 elif path.startswith("/api/models/") and path.endswith("/test"):
                     self._handle_test_model(path.split("/")[-2])
+                elif path == "/api/deployments":
+                    self._handle_upsert_deployment(body)
+                elif path.startswith("/api/deployments/") and path.endswith("/promote"):
+                    alias = urllib.parse.unquote(path.split("/")[-2])
+                    self._handle_promote_deployment(alias, body)
+                elif path == "/api/keys":
+                    self._handle_create_key(body)
+                elif path == "/api/traces/import":
+                    self._handle_import_traces(body)
                 elif path.startswith("/api/traces/") and path.endswith("/review"):
                     self._handle_review_trace(path.split("/")[-2], body)
                 elif path == "/api/evals/suites":
@@ -158,10 +184,14 @@ def create_handler(app: ForgeIQApp):
                     self._handle_export_finetune(body)
                 elif path == "/api/finetune/train":
                     self._handle_train_adapter(body)
+                elif path == "/api/finetune/deploy-ollama":
+                    self._handle_deploy_ollama(body)
                 elif path == "/api/finetune/carry-forward":
                     self._handle_carry_forward(body)
                 else:
                     self._send_json(404, {"error": f"Unknown route: {path}"})
+            except PermissionError as exc:
+                self._send_json(401, {"error": str(exc)})
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
@@ -186,6 +216,11 @@ def create_handler(app: ForgeIQApp):
             try:
                 if path.startswith("/api/models/"):
                     cur = conn.execute("DELETE FROM models WHERE id = ?", (path.split("/")[-1],))
+                elif path.startswith("/api/deployments/"):
+                    alias = urllib.parse.unquote(path.split("/")[-1])
+                    cur = conn.execute("DELETE FROM deployments WHERE alias = ?", (alias,))
+                elif path.startswith("/api/keys/"):
+                    cur = conn.execute("DELETE FROM api_keys WHERE id = ?", (path.split("/")[-1],))
                 elif path.startswith("/api/traces/"):
                     cur = conn.execute("DELETE FROM traces WHERE id = ?", (path.split("/")[-1],))
                 elif path.startswith("/api/evals/suites/"):
@@ -211,10 +246,9 @@ def create_handler(app: ForgeIQApp):
             conn = app.conn()
             try:
                 wf_rows = conn.execute(
-                    "SELECT DISTINCT workflow FROM traces UNION SELECT DISTINCT workflow FROM eval_suites"
+                    "SELECT DISTINCT workflow FROM traces UNION SELECT DISTINCT workflow FROM eval_suites UNION SELECT DISTINCT workflow FROM deployments"
                 ).fetchall()
                 workflows = sorted({r["workflow"] for r in wf_rows if r["workflow"]})
-                # Also build dynamic playground templates from existing traces/cases
                 case_rows = conn.execute(
                     "SELECT ec.title, es.workflow, ec.system_prompt, ec.user_prompt FROM eval_cases ec JOIN eval_suites es ON es.id = ec.suite_id ORDER BY ec.created_at DESC LIMIT 8"
                 ).fetchall()
@@ -251,6 +285,7 @@ def create_handler(app: ForgeIQApp):
                 cases_cnt = conn.execute("SELECT COUNT(*) AS c FROM eval_cases").fetchone()["c"]
                 datasets_cnt = conn.execute("SELECT COUNT(*) AS c FROM datasets").fetchone()["c"]
                 jobs_cnt = conn.execute("SELECT COUNT(*) AS c FROM training_jobs").fetchone()["c"]
+                deployments_cnt = conn.execute("SELECT COUNT(*) AS c FROM deployments").fetchone()["c"]
                 latest_run = conn.execute("SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT 1").fetchone()
 
                 total_traces = len(traces)
@@ -263,7 +298,7 @@ def create_handler(app: ForgeIQApp):
                 savings_pct = round(((rented_cost - actual_cost) / rented_cost) * 100.0, 1) if rented_cost > 0 else 0.0
 
                 wf_rows = conn.execute(
-                    "SELECT DISTINCT workflow FROM traces UNION SELECT DISTINCT workflow FROM eval_suites"
+                    "SELECT DISTINCT workflow FROM traces UNION SELECT DISTINCT workflow FROM eval_suites UNION SELECT DISTINCT workflow FROM deployments"
                 ).fetchall()
                 workflows = sorted({r["workflow"] for r in wf_rows if r["workflow"]})
 
@@ -280,6 +315,7 @@ def create_handler(app: ForgeIQApp):
                             "eval_cases": cases_cnt,
                             "datasets_compiled": datasets_cnt,
                             "training_jobs": jobs_cnt,
+                            "deployments_count": deployments_cnt,
                             "owned_models": sum(1 for m in models if m["tier"] == "owned_lora"),
                             "actual_cost_usd": round(actual_cost, 6),
                             "rented_equiv_cost_usd": round(rented_cost, 6),
@@ -389,25 +425,240 @@ def create_handler(app: ForgeIQApp):
             finally:
                 conn.close()
 
-        def _handle_chat_completions(self, body: dict[str, Any]) -> None:
-            model_id = body.get("model") or ""
-            messages = body.get("messages") or []
-            if not messages:
-                raise ValueError("'messages' array is required")
-            workflow = body.get("workflow") or self.headers.get("X-ForgeIQ-Workflow") or "general"
-            temperature = float(body.get("temperature", 0.2))
-            max_tokens = int(body.get("max_tokens", 512))
+        def _handle_list_deployments(self) -> None:
+            conn = app.conn()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT d.*,
+                           pm.name AS primary_model_name,
+                           cm.name AS canary_model_name,
+                           fm.name AS fallback_model_name,
+                           es.name AS eval_suite_name
+                    FROM deployments d
+                    LEFT JOIN models pm ON pm.id = d.primary_model_id
+                    LEFT JOIN models cm ON cm.id = d.canary_model_id
+                    LEFT JOIN models fm ON fm.id = d.fallback_model_id
+                    LEFT JOIN eval_suites es ON es.id = d.eval_suite_id
+                    ORDER BY d.updated_at DESC
+                    """
+                ).fetchall()
+                self._send_json(200, {"deployments": [_row_to_dict(r) for r in rows]})
+            finally:
+                conn.close()
+
+        def _handle_upsert_deployment(self, body: dict[str, Any]) -> None:
+            alias = (body.get("alias") or "").strip()
+            workflow = (body.get("workflow") or "").strip() or alias
+            primary_model_id = (body.get("primary_model_id") or "").strip()
+            if not alias or not primary_model_id:
+                raise ValueError("'alias' and 'primary_model_id' are required")
 
             conn = app.conn()
             try:
-                if model_id:
-                    model_row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO deployments (
+                        alias, workflow, primary_model_id, canary_model_id, canary_pct,
+                        fallback_model_id, eval_suite_id, min_pass_rate, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(alias) DO UPDATE SET
+                        workflow = excluded.workflow,
+                        primary_model_id = excluded.primary_model_id,
+                        canary_model_id = excluded.canary_model_id,
+                        canary_pct = excluded.canary_pct,
+                        fallback_model_id = excluded.fallback_model_id,
+                        eval_suite_id = excluded.eval_suite_id,
+                        min_pass_rate = excluded.min_pass_rate,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        alias,
+                        workflow,
+                        primary_model_id,
+                        (body.get("canary_model_id") or "").strip(),
+                        max(0, min(100, int(body.get("canary_pct") or 0))),
+                        (body.get("fallback_model_id") or "").strip(),
+                        (body.get("eval_suite_id") or "").strip(),
+                        float(body.get("min_pass_rate") or 90.0),
+                        utc_now(),
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM deployments WHERE alias = ?", (alias,)).fetchone()
+                self._send_json(201, {"deployment": _row_to_dict(row)})
+            finally:
+                conn.close()
+
+        def _handle_promote_deployment(self, alias: str, body: dict[str, Any]) -> None:
+            """
+            Verify candidate model passes the deployment's Eval Suite gate (>= min_pass_rate)
+            before flipping primary traffic onto it.
+            """
+            candidate_id = (body.get("candidate_model_id") or "").strip()
+            if not candidate_id:
+                raise ValueError("'candidate_model_id' is required")
+
+            conn = app.conn()
+            try:
+                dep = conn.execute("SELECT * FROM deployments WHERE alias = ?", (alias,)).fetchone()
+                if not dep:
+                    self._send_json(404, {"error": f"Deployment route '{alias}' not found"})
+                    return
+
+                gate_run = None
+                if dep["eval_suite_id"] and not body.get("skip_eval_gate"):
+                    gate_run = execute_eval_suite(conn, dep["eval_suite_id"], [candidate_id])
+                    score = gate_run["summary"][candidate_id]["pass_rate"]
+                    if score < float(dep["min_pass_rate"]):
+                        self._send_json(
+                            409,
+                            {
+                                "error": f"Promotion blocked by Eval Gate: {score}% < required {dep['min_pass_rate']}%",
+                                "eval_run": gate_run,
+                            },
+                        )
+                        return
+
+                conn.execute(
+                    """
+                    UPDATE deployments
+                    SET primary_model_id = ?, canary_model_id = '', canary_pct = 0, updated_at = ?
+                    WHERE alias = ?
+                    """,
+                    (candidate_id, utc_now(), alias),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM deployments WHERE alias = ?", (alias,)).fetchone()
+                self._send_json(200, {"promoted": True, "deployment": _row_to_dict(updated), "eval_run": gate_run})
+            finally:
+                conn.close()
+
+        def _handle_list_keys(self) -> None:
+            conn = app.conn()
+            try:
+                rows = conn.execute(
+                    "SELECT id, name, key_prefix, workflow_scope, requests_count, last_used_at, active, created_at FROM api_keys ORDER BY created_at DESC"
+                ).fetchall()
+                self._send_json(
+                    200,
+                    {
+                        "keys": [_row_to_dict(r) for r in rows],
+                        "auth_required": os.environ.get("FORGEIQ_REQUIRE_AUTH", "0") == "1",
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _handle_create_key(self, body: dict[str, Any]) -> None:
+            name = (body.get("name") or "").strip()
+            if not name:
+                raise ValueError("'name' is required")
+            raw_key, prefix, hashed = generate_api_key()
+            key_id = new_id("key")
+            conn = app.conn()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO api_keys (id, name, key_prefix, key_hash, workflow_scope, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (key_id, name, prefix, hashed, (body.get("workflow_scope") or "*").strip(), utc_now()),
+                )
+                conn.commit()
+                self._send_json(
+                    201,
+                    {
+                        "key": {
+                            "id": key_id,
+                            "name": name,
+                            "key_prefix": prefix,
+                            "workflow_scope": (body.get("workflow_scope") or "*").strip(),
+                            "raw_key": raw_key,
+                        }
+                    },
+                )
+            finally:
+                conn.close()
+
+        def _authenticate_gateway(self, conn: sqlite3.Connection) -> str:
+            auth_header = (self.headers.get("Authorization") or "").strip()
+            require_auth = os.environ.get("FORGEIQ_REQUIRE_AUTH", "0") == "1"
+            token = ""
+            if auth_header.lower().startswith("bearer "):
+                token = auth_header[7:].strip()
+
+            if token.startswith("fk_live_"):
+                row = conn.execute(
+                    "SELECT * FROM api_keys WHERE key_hash = ? AND active = 1",
+                    (hash_api_key(token),),
+                ).fetchone()
+                if not row:
+                    raise PermissionError("Invalid or revoked ForgeIQ API key")
+                conn.execute(
+                    "UPDATE api_keys SET requests_count = requests_count + 1, last_used_at = ? WHERE id = ?",
+                    (utc_now(), row["id"]),
+                )
+                conn.commit()
+                return row["name"]
+
+            if require_auth:
+                raise PermissionError("Missing or invalid Bearer fk_live_... API key (FORGEIQ_REQUIRE_AUTH=1)")
+            return ""
+
+        def _handle_chat_completions(self, body: dict[str, Any]) -> None:
+            requested_model = (body.get("model") or "").strip()
+            messages = body.get("messages") or []
+            if not messages:
+                raise ValueError("'messages' array is required")
+            temperature = float(body.get("temperature", 0.2))
+            max_tokens = int(body.get("max_tokens", 512))
+            stream = bool(body.get("stream", False))
+
+            conn = app.conn()
+            try:
+                api_key_name = self._authenticate_gateway(conn)
+                workflow = body.get("workflow") or self.headers.get("X-ForgeIQ-Workflow") or ""
+                route_alias = ""
+                fallback_model_id = ""
+
+                # Resolve deployment alias if requested_model matches a route
+                dep = conn.execute("SELECT * FROM deployments WHERE alias = ?", (requested_model,)).fetchone()
+                if dep:
+                    route_alias = dep["alias"]
+                    if not workflow:
+                        workflow = dep["workflow"]
+                    fallback_model_id = dep["fallback_model_id"] or ""
+                    if dep["canary_model_id"] and int(dep["canary_pct"]) > 0 and random.randint(1, 100) <= int(dep["canary_pct"]):
+                        target_model_id = dep["canary_model_id"]
+                    else:
+                        target_model_id = dep["primary_model_id"]
+                else:
+                    target_model_id = requested_model
+
+                if not workflow:
+                    workflow = "general"
+
+                if target_model_id:
+                    model_row = conn.execute("SELECT * FROM models WHERE id = ?", (target_model_id,)).fetchone()
                 else:
                     model_row = conn.execute("SELECT * FROM models ORDER BY created_at ASC LIMIT 1").fetchone()
                 if not model_row:
-                    raise ValueError(f"Model '{model_id or 'default'}' not found in registry")
+                    raise ValueError(f"Model or deployment route '{requested_model or 'default'}' not found")
+
                 model_dict = dict(model_row)
-                res = run_chat_completion(model_dict, messages, temperature=temperature, max_tokens=max_tokens, conn=conn)
+                fallback_used = 0
+                try:
+                    res = run_chat_completion(model_dict, messages, temperature=temperature, max_tokens=max_tokens, conn=conn)
+                except RuntimeError:
+                    if not fallback_model_id:
+                        raise
+                    fb_row = conn.execute("SELECT * FROM models WHERE id = ?", (fallback_model_id,)).fetchone()
+                    if not fb_row:
+                        raise
+                    model_dict = dict(fb_row)
+                    fallback_used = 1
+                    res = run_chat_completion(model_dict, messages, temperature=temperature, max_tokens=max_tokens, conn=conn)
 
                 sys_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "system")
                 user_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
@@ -417,15 +668,19 @@ def create_handler(app: ForgeIQApp):
                 conn.execute(
                     """
                     INSERT INTO traces (
-                        id, workflow, model_id, system_prompt, user_prompt, assistant_output,
+                        id, workflow, model_id, route_alias, fallback_used, api_key_name,
+                        system_prompt, user_prompt, assistant_output,
                         latency_ms, prompt_tokens, completion_tokens, estimated_cost_usd,
                         rented_equiv_cost_usd, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unreviewed', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unreviewed', ?)
                     """,
                     (
                         trace_id,
                         workflow,
                         model_dict["id"],
+                        route_alias,
+                        fallback_used,
+                        api_key_name,
                         sys_prompt,
                         user_prompt,
                         res["content"],
@@ -439,10 +694,24 @@ def create_handler(app: ForgeIQApp):
                 )
                 conn.commit()
 
+                completion_id = f"chatcmpl-{trace_id}"
+                if stream:
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for chunk in iter_sse_chunks(completion_id, model_dict["id"], res["content"]):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    self.close_connection = True
+                    return
+
                 self._send_json(
                     200,
                     {
-                        "id": f"chatcmpl-{trace_id}",
+                        "id": completion_id,
                         "object": "chat.completion",
                         "model": model_dict["id"],
                         "choices": [
@@ -460,6 +729,9 @@ def create_handler(app: ForgeIQApp):
                         "forgeiq": {
                             "trace_id": trace_id,
                             "workflow": workflow,
+                            "route_alias": route_alias,
+                            "routed_model_id": model_dict["id"],
+                            "fallback_used": bool(fallback_used),
                             "latency_ms": res["latency_ms"],
                             "estimated_cost_usd": res["estimated_cost_usd"],
                             "rented_equiv_cost_usd": res["rented_equiv_cost_usd"],
@@ -499,6 +771,71 @@ def create_handler(app: ForgeIQApp):
             try:
                 rows = conn.execute(sql, params).fetchall()
                 self._send_json(200, {"traces": [_row_to_dict(r) for r in rows]})
+            finally:
+                conn.close()
+
+        def _handle_import_traces(self, body: dict[str, Any]) -> None:
+            """Bulk import existing production logs (JSONL lines or JSON array) into Traces."""
+            raw_jsonl = (body.get("jsonl") or "").strip()
+            default_workflow = (body.get("workflow") or "imported").strip()
+            default_model_id = (body.get("model_id") or "").strip()
+
+            records: list[dict[str, Any]] = []
+            if isinstance(body.get("records"), list):
+                records = body["records"]
+            elif raw_jsonl:
+                if raw_jsonl.startswith("["):
+                    records = json.loads(raw_jsonl)
+                else:
+                    for line in raw_jsonl.splitlines():
+                        if line.strip():
+                            records.append(json.loads(line))
+            if not records:
+                raise ValueError("Provide 'jsonl' lines or 'records' array")
+
+            conn = app.conn()
+            try:
+                if not default_model_id:
+                    first_m = conn.execute("SELECT id FROM models ORDER BY created_at ASC LIMIT 1").fetchone()
+                    if not first_m:
+                        raise ValueError("Register at least one model before importing traces")
+                    default_model_id = first_m["id"]
+
+                inserted = 0
+                for rec in records:
+                    user_prompt = str(rec.get("user_prompt") or rec.get("input") or rec.get("prompt") or "").strip()
+                    output = str(rec.get("assistant_output") or rec.get("output") or rec.get("response") or "").strip()
+                    if not user_prompt or not output:
+                        continue
+                    wf = str(rec.get("workflow") or default_workflow)
+                    mid = str(rec.get("model_id") or default_model_id)
+                    status = str(rec.get("status") or ("corrected" if rec.get("expert_correction") else "unreviewed"))
+                    if status not in ("unreviewed", "passed", "failed", "corrected"):
+                        status = "unreviewed"
+                    conn.execute(
+                        """
+                        INSERT INTO traces (
+                            id, workflow, model_id, system_prompt, user_prompt, assistant_output,
+                            latency_ms, status, expert_correction, expert_notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_id("tr"),
+                            wf,
+                            mid,
+                            str(rec.get("system_prompt") or ""),
+                            user_prompt,
+                            output,
+                            int(rec.get("latency_ms") or 0),
+                            status,
+                            str(rec.get("expert_correction") or ""),
+                            str(rec.get("expert_notes") or ""),
+                            utc_now(),
+                        ),
+                    )
+                    inserted += 1
+                conn.commit()
+                self._send_json(201, {"imported": inserted})
             finally:
                 conn.close()
 
@@ -833,6 +1170,28 @@ def create_handler(app: ForgeIQApp):
             finally:
                 conn.close()
 
+        def _handle_deploy_ollama(self, body: dict[str, Any]) -> None:
+            model_id = (body.get("model_id") or "").strip()
+            ollama_url = (body.get("ollama_url") or "http://127.0.0.1:11434").strip()
+            ollama_name = (body.get("ollama_name") or "").strip()
+            if not model_id or not ollama_name:
+                raise ValueError("'model_id' and 'ollama_name' are required")
+            conn = app.conn()
+            try:
+                ad = conn.execute("SELECT modelfile_text FROM model_adapters WHERE model_id = ?", (model_id,)).fetchone()
+                if not ad or not ad["modelfile_text"]:
+                    raise ValueError("Model does not have a generated Ollama Modelfile yet")
+                result = deploy_ollama_modelfile(ollama_url, ollama_name, ad["modelfile_text"])
+                if result.get("ok"):
+                    conn.execute(
+                        "UPDATE models SET provider_type = 'openai_compat', endpoint_url = ?, base_model = ? WHERE id = ?",
+                        (ollama_url.rstrip("/") + "/v1", ollama_name, model_id),
+                    )
+                    conn.commit()
+                self._send_json(200 if result.get("ok") else 502, result)
+            finally:
+                conn.close()
+
         def _handle_carry_forward(self, body: dict[str, Any]) -> None:
             new_name = (body.get("name") or "").strip()
             new_base_model = (body.get("base_model") or "").strip()
@@ -869,7 +1228,6 @@ def create_handler(app: ForgeIQApp):
                         now,
                     ),
                 )
-                # Copy parent adapter knowledge if present so carried model retains learned behaviors
                 if parent_model_id:
                     parent_adapter = conn.execute(
                         "SELECT * FROM model_adapters WHERE model_id = ?",
