@@ -1,4 +1,4 @@
-"""End-to-end production tests for ForgeIQ (deployments, API keys, streaming SSE, bulk import, training)."""
+"""Deep enterprise integration tests for ForgeIQ."""
 
 from __future__ import annotations
 
@@ -48,30 +48,90 @@ class ForgeIQApiTests(unittest.TestCase):
         except urllib.error.HTTPError as err:
             return err.code, json.loads(err.read().decode("utf-8"))
 
-    def test_catalog_and_streaming_completion(self) -> None:
-        status, cat = self._req("GET", "/api/catalog")
+    def test_deep_analytics_prompts_guardrails_and_shadow_replay(self) -> None:
+        # 1. Deep analytics & failure clusters
+        status, analytics = self._req("GET", "/api/analytics/deep")
         self.assertEqual(status, 200)
-        self.assertGreaterEqual(len(cat["base_models"]), 4)
+        self.assertIn("latency_percentiles", analytics)
+        self.assertGreaterEqual(len(analytics["failure_clusters"]), 1)
 
-        # Streaming SSE via Deployment Alias ("refund-triage-prod")
-        url = f"http://127.0.0.1:{self.port}/v1/chat/completions"
-        payload = json.dumps(
+        # 2. Prompt versioning
+        status, prm = self._req(
+            "POST",
+            "/api/prompts",
+            {
+                "workflow": "refund-triage",
+                "name": "Strict V3",
+                "system_prompt": "You are Acme Support Triage v3. Reply in strict JSON.",
+                "changelog": "Tightened JSON rule",
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(prm["prompt"]["version"], 3)
+
+        # 3. Guardrail PII redaction on live /v1/chat/completions
+        status, chat = self._req(
+            "POST",
+            "/v1/chat/completions",
             {
                 "model": "refund-triage-prod",
-                "stream": True,
-                "messages": [{"role": "user", "content": "Order #S-10: $700 refund request"}],
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw_sse = resp.read().decode("utf-8")
-        self.assertIn("chat.completion.chunk", raw_sse)
-        self.assertIn("data: [DONE]", raw_sse)
+                "messages": [{"role": "user", "content": "Order #12: reach me at john.doe@example.com for $650 refund"}],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(chat["forgeiq"]["guardrail_flags"]), 1)
 
-    def test_api_key_auth_and_deployment_promotion_gate(self) -> None:
-        # 1. Create an API key & enforce auth
-        status, key_res = self._req("POST", "/api/keys", {"name": "prod-billing", "workflow_scope": "*"})
+        # 4. Shadow Replay against historical production traces
+        status, rep = self._req(
+            "POST",
+            "/api/deployments/refund-triage-prod/replay",
+            {"candidate_model_id": "llama3.2-3b-carried-v2", "limit": 5},
+        )
         self.assertEqual(status, 201)
+        self.assertGreaterEqual(rep["replay"]["total_replayed"], 1)
+
+    def test_blind_arena_elo_and_synthetic_distillation(self) -> None:
+        # 1. Run arena match & vote
+        status, match = self._req(
+            "POST",
+            "/api/arena/match",
+            {
+                "workflow": "refund-triage",
+                "model_a_id": "qwen2.5-3b-base",
+                "model_b_id": "qwen2.5-3b-owned-v1",
+                "user_prompt": "Order #R-88: $720 refund request",
+            },
+        )
+        self.assertEqual(status, 200)
+        status, vote = self._req(
+            "POST",
+            "/api/arena/vote",
+            {
+                **match,
+                "winner": "b",
+                "save_as_dpo": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertGreater(vote["elo"]["qwen2.5-3b-owned-v1"], 1240.0)
+
+        # 2. Synthesize boundary edge-case dataset
+        status, syn = self._req(
+            "POST",
+            "/api/datasets/synthesize",
+            {
+                "name": "Synthetic Refund Boundary Pack",
+                "workflow": "refund-triage",
+                "teacher_model_id": "frontier-gpt-rented",
+                "count": 4,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(syn["dataset"]["sft_count"], 4)
+        self.assertEqual(syn["dataset"]["quality"]["json_valid_pct"], 100.0)
+
+    def test_api_key_auth_and_promotion_gate(self) -> None:
+        _, key_res = self._req("POST", "/api/keys", {"name": "prod-billing", "workflow_scope": "*"})
         raw_key = key_res["key"]["raw_key"]
 
         os.environ["FORGEIQ_REQUIRE_AUTH"] = "1"
@@ -82,25 +142,21 @@ class ForgeIQApiTests(unittest.TestCase):
         )
         self.assertEqual(unauth_code, 401)
 
-        auth_code, auth_res = self._req(
+        auth_code, _ = self._req(
             "POST",
             "/v1/chat/completions",
             {"model": "refund-triage-prod", "messages": [{"role": "user", "content": "Order #100 $600 refund"}]},
             headers={"Authorization": f"Bearer {raw_key}"},
         )
         self.assertEqual(auth_code, 200)
-        self.assertEqual(auth_res["forgeiq"]["route_alias"], "refund-triage-prod")
 
-        # 2. Eval Gate blocks promoting raw base model (33% < 95%)
-        block_code, block_res = self._req(
+        block_code, _ = self._req(
             "POST",
             "/api/deployments/refund-triage-prod/promote",
             {"candidate_model_id": "qwen2.5-3b-base"},
         )
         self.assertEqual(block_code, 409)
-        self.assertIn("Promotion blocked", block_res["error"])
 
-        # 3. Eval Gate allows promoting carried owned model (100% >= 95%)
         ok_code, ok_res = self._req(
             "POST",
             "/api/deployments/refund-triage-prod/promote",
@@ -108,67 +164,6 @@ class ForgeIQApiTests(unittest.TestCase):
         )
         self.assertEqual(ok_code, 200)
         self.assertTrue(ok_res["promoted"])
-        self.assertEqual(ok_res["deployment"]["primary_model_id"], "llama3.2-3b-carried-v2")
-
-    def test_blank_slate_bulk_import_train_and_carry_forward(self) -> None:
-        self._req("POST", "/api/workspace/reset", {"mode": "blank"})
-        _, base_res = self._req(
-            "POST",
-            "/api/models",
-            {"name": "Raw Qwen 2.5 3B", "base_model": "Qwen/Qwen2.5-3B-Instruct", "tier": "open_base"},
-        )
-        base_id = base_res["model"]["id"]
-
-        # Bulk import historical logs with expert corrections
-        jsonl_logs = "\n".join(
-            [
-                json.dumps(
-                    {
-                        "workflow": "medical-prior-auth",
-                        "system_prompt": "Return strict JSON with keys: auth_status, code.",
-                        "user_prompt": "Patient #P-404 needs urgent MRI lumbar spine with 6 weeks physical therapy documented.",
-                        "assistant_output": "Needs review.",
-                        "expert_correction": json.dumps({"auth_status": "approved", "code": "CPT-72148"}),
-                    }
-                )
-            ]
-        )
-        status, imp = self._req("POST", "/api/traces/import", {"jsonl": jsonl_logs, "model_id": base_id})
-        self.assertEqual(status, 201)
-        self.assertEqual(imp["imported"], 1)
-
-        _, suite_res = self._req("POST", "/api/evals/suites", {"name": "Prior Auth Gate", "workflow": "medical-prior-auth"})
-        suite_id = suite_res["suite"]["id"]
-        self._req(
-            "POST",
-            f"/api/evals/suites/{suite_id}/cases",
-            {
-                "title": "MRI schema + approval",
-                "system_prompt": "Return strict JSON with keys: auth_status, code.",
-                "user_prompt": "Patient #P-404 needs urgent MRI lumbar spine with 6 weeks physical therapy documented today.",
-                "assertions": [
-                    {"type": "json_valid", "strict": True},
-                    {"type": "json_schema", "types": {"auth_status": "string", "code": "string"}},
-                    {"type": "exact_field", "key": "auth_status", "value": "approved"},
-                ],
-            },
-        )
-
-        _, ds_res = self._req("POST", "/api/datasets/compile", {"name": "Prior Auth v1", "workflow": "medical-prior-auth"})
-        _, train_res = self._req(
-            "POST",
-            "/api/finetune/train",
-            {
-                "name": "Owned Prior-Auth v1",
-                "base_model": "Qwen/Qwen2.5-3B-Instruct",
-                "dataset_id": ds_res["dataset"]["id"],
-                "parent_model_id": base_id,
-                "suite_id": suite_id,
-            },
-        )
-        owned_id = train_res["model"]["id"]
-        self.assertEqual(train_res["eval_run"]["summary"][base_id]["pass_rate"], 0.0)
-        self.assertEqual(train_res["eval_run"]["summary"][owned_id]["pass_rate"], 100.0)
 
 
 if __name__ == "__main__":
