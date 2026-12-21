@@ -1,0 +1,17 @@
+services:
+  forgeiq:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      FORGEIQ_HOST: "0.0.0.0"
+      FORGEIQ_PORT: "8000"
+      FORGEIQ_DB_PATH: "/app/backend/data/forgeiq.db"
+      FORGEIQ_SEED: "0"
+      FORGEIQ_REQUIRE_AUTH: "1"
+    volumes:
+      - forgeiq_data:/app/backend/data
+    restart: unless-stopped
+
+volumes:
+  forgeiq_data:
