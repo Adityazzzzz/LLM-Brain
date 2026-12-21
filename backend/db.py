@@ -1,9 +1,11 @@
-"""SQLite persistence, schema initialization, adapter storage, and optional sample workspace seeding."""
+"""SQLite persistence, schema initialization, deployment routes, API keys, and optional sample seeding."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -60,12 +62,12 @@ BASE_MODEL_CATALOG = [
 ]
 
 PROVIDER_PRESETS = [
-    {"id": "simulator", "label": "Built-in Adapter Simulator ($0 / Instant)", "endpoint_url": "", "api_key_env": ""},
     {"id": "ollama", "label": "Ollama Local (http://127.0.0.1:11434/v1)", "endpoint_url": "http://127.0.0.1:11434/v1", "api_key_env": ""},
-    {"id": "lmstudio", "label": "LM Studio Local (http://127.0.0.1:1234/v1)", "endpoint_url": "http://127.0.0.1:1234/v1", "api_key_env": ""},
     {"id": "vllm", "label": "vLLM Server (http://127.0.0.1:8080/v1)", "endpoint_url": "http://127.0.0.1:8080/v1", "api_key_env": ""},
+    {"id": "lmstudio", "label": "LM Studio Local (http://127.0.0.1:1234/v1)", "endpoint_url": "http://127.0.0.1:1234/v1", "api_key_env": ""},
     {"id": "groq", "label": "Groq OpenAI-Compat", "endpoint_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY"},
     {"id": "openai", "label": "OpenAI / Custom Endpoint", "endpoint_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
+    {"id": "simulator", "label": "Built-in Adapter Simulator (Offline Demo)", "endpoint_url": "", "api_key_env": ""},
 ]
 
 
@@ -75,6 +77,16 @@ def utc_now() -> str:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
+
+
+def hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def generate_api_key() -> tuple[str, str, str]:
+    raw = f"fk_live_{secrets.token_hex(16)}"
+    prefix = raw[:15] + "..."
+    return raw, prefix, hash_api_key(raw)
 
 
 def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
@@ -102,6 +114,31 @@ CREATE TABLE IF NOT EXISTS models (
     adapter_version TEXT DEFAULT '',
     parent_model_id TEXT DEFAULT '',
     notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deployments (
+    alias TEXT PRIMARY KEY,
+    workflow TEXT NOT NULL,
+    primary_model_id TEXT NOT NULL,
+    canary_model_id TEXT DEFAULT '',
+    canary_pct INTEGER NOT NULL DEFAULT 0,
+    fallback_model_id TEXT DEFAULT '',
+    eval_suite_id TEXT DEFAULT '',
+    min_pass_rate REAL NOT NULL DEFAULT 90.0,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (primary_model_id) REFERENCES models(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    workflow_scope TEXT NOT NULL DEFAULT '*',
+    requests_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
 
@@ -134,6 +171,9 @@ CREATE TABLE IF NOT EXISTS traces (
     id TEXT PRIMARY KEY,
     workflow TEXT NOT NULL,
     model_id TEXT NOT NULL,
+    route_alias TEXT DEFAULT '',
+    fallback_used INTEGER NOT NULL DEFAULT 0,
+    api_key_name TEXT DEFAULT '',
     system_prompt TEXT NOT NULL DEFAULT '',
     user_prompt TEXT NOT NULL,
     assistant_output TEXT NOT NULL,
@@ -210,17 +250,26 @@ CREATE TABLE IF NOT EXISTS datasets (
 """
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db(conn: sqlite3.Connection, seed: bool = True) -> None:
     conn.executescript(SCHEMA_SQL)
+    _ensure_column(conn, "traces", "route_alias", "TEXT DEFAULT ''")
+    _ensure_column(conn, "traces", "fallback_used", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "traces", "api_key_name", "TEXT DEFAULT ''")
     conn.commit()
-    if seed:
+    if seed and os.environ.get("FORGEIQ_SEED", "1") != "0":
         row = conn.execute("SELECT COUNT(*) AS cnt FROM models").fetchone()
         if row["cnt"] == 0:
             seed_demo_data(conn)
 
 
 def clear_all_data(conn: sqlite3.Connection) -> None:
-    """Wipe all workspace data cleanly for a blank-slate start."""
+    """Wipe all workspace data cleanly for a blank-slate production start."""
     conn.executescript(
         """
         DELETE FROM eval_results;
@@ -231,6 +280,8 @@ def clear_all_data(conn: sqlite3.Connection) -> None:
         DELETE FROM model_adapters;
         DELETE FROM datasets;
         DELETE FROM traces;
+        DELETE FROM deployments;
+        DELETE FROM api_keys;
         DELETE FROM models;
         """
     )
@@ -258,7 +309,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             1150,
             "",
             "",
-            "Expensive rented frontier API used as baseline reference.",
+            "Expensive rented frontier API used as fallback & baseline reference.",
             _ts(120),
         ),
         (
@@ -340,6 +391,9 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "tr_demo_001",
             "refund-triage",
             "qwen2.5-3b-base",
+            "",
+            0,
+            "",
             refund_sys,
             "Order #A-9921: Customer bought a $640 Pro Dock 10 days ago, unopened, wants a full refund.",
             json.dumps(
@@ -371,6 +425,9 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "tr_demo_002",
             "refund-triage",
             "qwen2.5-3b-base",
+            "",
+            0,
+            "",
             refund_sys,
             "Order #B-1140: Customer opened toner cartridge pack 3 days ago, changed mind, not defective.",
             "Sure! Since it was only 3 days ago, you can return the opened toner for a full refund.",
@@ -396,6 +453,9 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "tr_demo_003",
             "refund-triage",
             "qwen2.5-3b-owned-v1",
+            "refund-triage-prod",
+            0,
+            "prod-app",
             refund_sys,
             "Order #C-7732: Sensor hub failed after 18 months of normal use. Customer asks for warranty replacement.",
             json.dumps(
@@ -421,6 +481,9 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "tr_demo_004",
             "invoice-extraction",
             "qwen2.5-3b-base",
+            "",
+            0,
+            "",
             invoice_sys,
             "Invoice #INV-409 from Apex Metals LLC (unverified vendor). Subtotal $11,200, Tax Exempt: No.",
             "```json\n{\"vendor\": \"Apex Metals LLC\", \"invoice_number\": \"INV-409\", \"total_usd\": 11200, \"tax_exempt\": false, \"risk_flag\": false}\n```",
@@ -440,6 +503,9 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
             "tr_demo_005",
             "invoice-extraction",
             "llama3.2-3b-carried-v2",
+            "invoice-prod",
+            0,
+            "erp-sync",
             invoice_sys,
             "Invoice #INV-512 from Trusted Cloud Inc (verified). Total $2,450.00, Tax Exempt: Yes.",
             json.dumps(
@@ -467,11 +533,12 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
     conn.executemany(
         """
         INSERT INTO traces (
-            id, workflow, model_id, system_prompt, user_prompt, assistant_output,
+            id, workflow, model_id, route_alias, fallback_used, api_key_name,
+            system_prompt, user_prompt, assistant_output,
             latency_ms, prompt_tokens, completion_tokens, estimated_cost_usd,
             rented_equiv_cost_usd, status, failure_category, expert_correction,
             expert_notes, promoted_to_eval_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         traces,
     )
@@ -495,6 +562,19 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
     conn.executemany(
         "INSERT INTO eval_suites (id, name, workflow, description, created_at) VALUES (?, ?, ?, ?, ?)",
         suites,
+    )
+
+    conn.executemany(
+        """
+        INSERT INTO deployments (
+            alias, workflow, primary_model_id, canary_model_id, canary_pct,
+            fallback_model_id, eval_suite_id, min_pass_rate, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("refund-triage-prod", "refund-triage", "qwen2.5-3b-owned-v1", "llama3.2-3b-carried-v2", 10, "frontier-gpt-rented", "suite_refund_policy", 95.0, _ts(5)),
+            ("invoice-prod", "invoice-extraction", "llama3.2-3b-carried-v2", "", 0, "frontier-gpt-rented", "suite_invoice_guard", 90.0, _ts(4)),
+        ],
     )
 
     cases = [
@@ -614,15 +694,15 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         (run_id, "suite_refund_policy", json.dumps(summary), _ts(10)),
     )
     seeded_results = [
-        ("er_1", run_id, "case_demo_001", "qwen2.5-3b-base", traces[0][5], 0, 0.67, 245, 0.000016, json.dumps([{"type": "exact_field", "passed": False, "detail": "Expected decision='escalate', got 'approve'"}])),
-        ("er_2", run_id, "case_demo_002", "qwen2.5-3b-base", traces[1][5], 0, 0.0, 232, 0.000013, json.dumps([{"type": "json_valid", "passed": False, "detail": "Invalid JSON output"}])),
+        ("er_1", run_id, "case_demo_001", "qwen2.5-3b-base", traces[0][7], 0, 0.67, 245, 0.000016, json.dumps([{"type": "exact_field", "passed": False, "detail": "Expected decision='escalate', got 'approve'"}])),
+        ("er_2", run_id, "case_demo_002", "qwen2.5-3b-base", traces[1][7], 0, 0.0, 232, 0.000013, json.dumps([{"type": "json_valid", "passed": False, "detail": "Invalid JSON output"}])),
         ("er_3", run_id, "case_demo_003", "qwen2.5-3b-base", '{"decision":"approve","reason_code":"WARRANTY_24M","customer_reply":"Covered under warranty."}', 1, 1.0, 237, 0.000014, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
-        ("er_4", run_id, "case_demo_001", "qwen2.5-3b-owned-v1", traces[0][13], 1, 1.0, 252, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
-        ("er_5", run_id, "case_demo_002", "qwen2.5-3b-owned-v1", traces[1][13], 1, 1.0, 244, 0.000016, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
-        ("er_6", run_id, "case_demo_003", "qwen2.5-3b-owned-v1", traces[2][5], 1, 1.0, 258, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
-        ("er_7", run_id, "case_demo_001", "llama3.2-3b-carried-v2", traces[0][13], 1, 1.0, 210, 0.000014, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
-        ("er_8", run_id, "case_demo_002", "llama3.2-3b-carried-v2", traces[1][13], 1, 1.0, 206, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
-        ("er_9", run_id, "case_demo_003", "llama3.2-3b-carried-v2", traces[2][5], 1, 1.0, 208, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
+        ("er_4", run_id, "case_demo_001", "qwen2.5-3b-owned-v1", traces[0][15], 1, 1.0, 252, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
+        ("er_5", run_id, "case_demo_002", "qwen2.5-3b-owned-v1", traces[1][15], 1, 1.0, 244, 0.000016, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
+        ("er_6", run_id, "case_demo_003", "qwen2.5-3b-owned-v1", traces[2][7], 1, 1.0, 258, 0.000017, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
+        ("er_7", run_id, "case_demo_001", "llama3.2-3b-carried-v2", traces[0][15], 1, 1.0, 210, 0.000014, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='escalate'"}])),
+        ("er_8", run_id, "case_demo_002", "llama3.2-3b-carried-v2", traces[1][15], 1, 1.0, 206, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='deny'"}])),
+        ("er_9", run_id, "case_demo_003", "llama3.2-3b-carried-v2", traces[2][7], 1, 1.0, 208, 0.000013, json.dumps([{"type": "exact_field", "passed": True, "detail": "decision='approve'"}])),
     ]
     conn.executemany(
         """
